@@ -84,3 +84,22 @@ def test_an_error_inside_a_transaction_keeps_its_earlier_rows(isolated_db):
         conn.execute("INSERT INTO findings (id) VALUES ('x')")
     conn.commit()
     assert conn.execute("SELECT value FROM daemon_state WHERE key='a'").fetchone() == ("1",)
+
+
+def test_a_journal_file_that_disappears_during_the_check_is_no_error(tmp_path, monkeypatch):
+    from src.brain import sqlite_security
+
+    path = tmp_path / "new.db"
+    path.touch()
+    journal = tmp_path / "new.db-journal"
+    journal.touch()
+    real_chmod = os.chmod
+
+    def another_process_ends_first(target, *args, **kwargs):
+        if Path(target) == journal:
+            journal.unlink()
+        real_chmod(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_security.os, "chmod", another_process_ends_first)
+    sqlite_security.secure_sqlite_files(path)
+    assert not journal.exists()
