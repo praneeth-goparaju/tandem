@@ -11,6 +11,9 @@ import pytest
 
 from src.brain.connector.vault.paths import PathRefused
 from src.brain.connector.vault.read import (
+    AS_TYPED,
+    WORDS_IN_LINE,
+    WORDS_IN_NOTE,
     Match,
     NoSuchFolder,
     NotDownloaded,
@@ -445,3 +448,46 @@ def test_read_of_one_line_over_the_limit_returns_its_beginning(vault: Path) -> N
     assert result.text == "x" * 20
     assert result.cut_after == 1
     assert result.cut_in_line
+
+
+def test_search_finds_the_words_in_another_order_only_when_the_phrase_is_nowhere(
+    vault: Path,
+) -> None:
+    _write(vault, "Notes/Order.md", "zebra stripes paint\n")
+    _write(vault, "Notes/Phrase.md", "paint the zebra\n")
+
+    other_order = search_vault(vault, "Paint ZEBRA")
+    as_typed = search_vault(vault, "paint the zebra")
+
+    assert other_order.found_by == WORDS_IN_LINE
+    assert {m.path for m in other_order.matches} == {"Notes/Order.md", "Notes/Phrase.md"}
+    assert as_typed.found_by == AS_TYPED
+    assert [m.path for m in as_typed.matches] == ["Notes/Phrase.md"]
+
+
+def test_search_finds_a_note_by_words_spread_over_its_lines_and_its_name(vault: Path) -> None:
+    _write(vault, "Notes/Zebra Budget.md", "# Plan\n\nfirst paint\npaint and brushes\n")
+    _write(vault, "Notes/Other.md", "paint\n")
+
+    result = search_vault(vault, "zebra brushes paint")
+
+    assert result.found_by == WORDS_IN_NOTE
+    assert result.matches == [Match("Notes/Zebra Budget.md", 4, "paint and brushes")]
+
+
+def test_search_finds_a_note_by_its_file_name(vault: Path) -> None:
+    _write(vault, "Notes/Zebra Budget.md", "# Plan\n")
+
+    assert search(vault, "zebra") == [Match("Notes/Zebra Budget.md", 1, "# Plan")]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("tags", "Zebra"), ("done", "true"), ("done", "True"), ("status", "open")]
+)
+def test_search_field_matches_lists_truth_values_and_any_case(
+    vault: Path, field: str, value: str
+) -> None:
+    _write(vault, "Notes/F.md", "---\ntags: [paint, zebra]\ndone: true\nstatus: Open\n---\nx\n")
+    _write(vault, "Notes/G.md", "---\ntags: [paint]\ndone: false\nstatus: closed\n---\nx\n")
+
+    assert [m.path for m in search(vault, "", folder="Notes", field=(field, value))] == ["Notes/F.md"]

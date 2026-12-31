@@ -261,6 +261,8 @@ async def _vault_search(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
             f"Showing {shown} of {result.total} hits, newest notes first. "
             f"{left_out} hits not shown, from these notes or older ones."
         )
+    if result.found_by != read.AS_TYPED:
+        first = f"No line has these words as you typed them. Below: {result.found_by}. {first}"
     hits = [f"{m.path}:{m.line}: {m.text}" for m in result.matches]
     return "\n".join([first, *unread, *hits, *not_searched])
 
