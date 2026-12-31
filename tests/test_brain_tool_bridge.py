@@ -271,7 +271,7 @@ def test_parse_caller_context_reads_outside_content_and_areas() -> None:
 
     plain = parse_caller_context(_ENVELOPE)
     assert plain is not None
-    assert (plain.outside_content, plain.areas) == (False, None)
+    assert (plain.outside_content, plain.areas) == (True, None)
     every_area = parse_caller_context({**_ENVELOPE, "outside_content": False, "areas": None})
     assert every_area is not None
     assert every_area.areas is None

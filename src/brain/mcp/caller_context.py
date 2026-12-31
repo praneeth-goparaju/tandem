@@ -47,7 +47,8 @@ def parse_caller_context(value: object) -> ToolCaller | None:
     is_reply = value.get("is_reply")
     untrusted_input = value.get("untrusted_input")
     raw_web_terms = value.get("web_query_terms", [])
-    outside_content = value.get("outside_content", False)
+    # A client that does not say so may have read mail or web pages before this call.
+    outside_content = value.get("outside_content", True)
     raw_areas = value.get("areas")
     raw_vault_paths = value.get("vault_paths")
     slack_channel, slack_thread_ts = value.get("slack_channel"), value.get("slack_thread_ts")
