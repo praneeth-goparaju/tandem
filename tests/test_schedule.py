@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from src.orchestrator.schedule import cron_trigger
 
 from src.orchestrator import registry, scheduler
+from src.orchestrator.schedule import cron_trigger
 
 BERLIN = ZoneInfo("Europe/Berlin")
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
