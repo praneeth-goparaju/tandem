@@ -73,10 +73,14 @@ def _git(history: Path, vault: Path, *args: str) -> subprocess.CompletedProcess[
         "GIT_WORK_TREE": str(vault),
         "LC_ALL": "C",  # its messages are read below
     }
-    return subprocess.run(  # noqa: S603
-        [git, *args], cwd=vault, env=env, capture_output=True, text=True,
-        timeout=_GIT_TIMEOUT_SECONDS, check=False,
-    )
+    try:
+        return subprocess.run(  # noqa: S603
+            [git, *args], cwd=vault, env=env, capture_output=True, text=True,
+            timeout=_GIT_TIMEOUT_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        (history / "index.lock").unlink(missing_ok=True)  # left by the git that was just stopped
+        raise BackupError(f"git took longer than {_GIT_TIMEOUT_SECONDS} seconds and was stopped") from exc
 
 
 def _has_notes(vault: Path) -> bool:
@@ -85,6 +89,19 @@ def _has_notes(vault: Path) -> bool:
         if any(name.endswith(".md") for name in files):
             return True
     return False
+
+
+def _refuse_nested_repositories(history: Path, vault: Path) -> None:
+    """Fail for a folder with a .git of its own: git keeps a reference to it, not its files."""
+    listed = _git(history, vault, "ls-files", "-s", "-z")
+    if listed.returncode != 0:
+        raise BackupError(f"git ls-files failed: {listed.stderr.strip()[:_MAX_REASON]}")
+    nested = [entry.split("\t", 1)[1] for entry in listed.stdout.split("\0") if entry.startswith("160000 ")]
+    if nested:
+        raise BackupError(
+            "these folders are Git repositories of their own, so their files would not be saved: "
+            f"{', '.join(nested)[:_MAX_REASON]}. Move them out of the vault, or remove their .git folder"
+        )
 
 
 def _refuse_mass_deletion(history: Path, vault: Path) -> None:
@@ -119,6 +136,7 @@ def snapshot_vault(
     unread = [line for line in added.stderr.splitlines() if any(word in line for word in _UNREADABLE)]
     if unread:  # git only warns, and would commit the notes in there as deleted
         raise BackupError(f"part of the vault could not be read: {'; '.join(unread)[:_MAX_REASON]}")
+    _refuse_nested_repositories(history, vault)
     if not allow_mass_deletion:
         _refuse_mass_deletion(history, vault)
     staged = _git(history, vault, "diff", "--cached", "--quiet")
@@ -175,15 +193,21 @@ def run_backup(
     history: Path | None = None,
     allow_mass_deletion: bool = False,
 ) -> str:
-    """Back up the vault and the database; advance the success stamp only when both worked."""
+    """Back up the database and the vault; advance the success stamp only when both worked.
+
+    The database comes first, because a vault that needs the owner can stay so for days.
+    """
     today = datetime.now().strftime("%Y-%m-%d")
+    database_problem = None
+    try:
+        copy = copy_database(database, today=today)
+    except (BackupError, OSError, sqlite3.Error) as exc:
+        database_problem = f"database copy failed: {exc}"
     vault_result = snapshot_vault(
         vault, history or vault_history_dir(), today=today, allow_mass_deletion=allow_mass_deletion
     )
-    try:
-        copy = copy_database(database, today=today)
-    except (OSError, sqlite3.Error) as exc:
-        raise BackupError(f"database copy failed: {exc}") from exc
+    if database_problem:
+        raise BackupError(database_problem)
     atomic_write_text(
         stamp_path(database), datetime.now(UTC).isoformat(timespec="seconds") + "\n",
         mode=0o600, preserve_existing_mode=False,

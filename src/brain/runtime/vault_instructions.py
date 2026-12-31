@@ -32,14 +32,15 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     return data or {}
 
 
-def _deep_merge(base: dict, overlay: dict) -> dict:
-    out = dict(base)
-    for k, v in overlay.items():
-        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = _deep_merge(out[k], v)
+def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in overlay.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = deep_merge(current, value)
         else:
-            out[k] = v
-    return out
+            merged[key] = value
+    return merged
 
 
 def load_config(
@@ -58,7 +59,7 @@ def load_config(
     overlay = _read_yaml(overlay_root / "vault_instructions.yaml")
     base_vi = base.get("vault_instructions") or {}
     over_vi = overlay.get("vault_instructions") or {}
-    return _deep_merge(base_vi, over_vi)
+    return deep_merge(base_vi, over_vi)
 
 
 class UnsafeInstructionPathError(OSError):

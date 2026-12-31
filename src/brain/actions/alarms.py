@@ -51,6 +51,7 @@ def all_day_alarm_at(day: date, minutes_before: int) -> datetime:
 def due_date_components(due_local: datetime) -> Any:
     from Foundation import NSDateComponents, NSTimeZone
 
+    due_local = due_local.astimezone()  # the components below are read in this Mac's time zone
     comps = NSDateComponents.alloc().init()
     comps.setYear_(due_local.year)
     comps.setMonth_(due_local.month)

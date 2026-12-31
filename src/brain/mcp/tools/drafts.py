@@ -1,18 +1,13 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import date
 
 from src.brain.atomic_io import atomic_create_text
 from src.brain.mcp.tool_registry import brain_tool
+from src.brain.slug import slugify
 
 _KINDS = {"reply", "email", "message", "doc"}
-
-
-def _slugify(s: str) -> str:
-    s = re.sub(r"[^a-zA-Z0-9]+", "-", s.lower()).strip("-")
-    return s[:60] or "draft"
 
 
 @brain_tool(
@@ -54,7 +49,7 @@ async def create_draft(args):
     finding_id = args.get("finding_id", "").strip()
 
     today = date.today().isoformat()
-    slug = _slugify(title)
+    slug = slugify(title, "draft")
     path = drafts_dir / f"{today}-{kind}-{slug}.md"
 
     fm = [
@@ -65,15 +60,17 @@ async def create_draft(args):
         fm.append(f"recipient: {json.dumps(recipient, ensure_ascii=False)}")
     if finding_id:
         fm.append(f"source_finding_id: {json.dumps(finding_id, ensure_ascii=False)}")
-    fm.append("---")
-
-    parts = ["\n".join(fm), "", f"# {title}", ""]
-    if recipient:
-        parts.append(f"**To:** {recipient}")
-        parts.append("")
-    if context:
-        parts.append(f"> {context}")
-        parts.append("")
+    if kind == "message":
+        # Everything below the frontmatter of a message is sent, so the notes for the reviewer stay in it.
+        if context:
+            fm.append(f"context: {json.dumps(context, ensure_ascii=False)}")
+        parts = ["\n".join([*fm, "---"]), ""]
+    else:
+        parts = ["\n".join([*fm, "---"]), "", f"# {title}", ""]
+        if recipient:
+            parts += [f"**To:** {recipient}", ""]
+        if context:
+            parts += ["\n".join(f"> {line}" for line in context.splitlines()), ""]
     parts.append(body.rstrip() + "\n")
 
     text = "\n".join(parts)

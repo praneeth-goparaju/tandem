@@ -1,17 +1,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-from typing import Any
 
-from src.db import content_hash, get_db, short_id, utcnow
+from src.db import content_hash, get_db, rows_as_dicts, short_id, utcnow
 
 INTAKE_STATUSES = ("pending", "promoted", "dismissed")
-
-
-def _rows_as_dicts(cur: sqlite3.Cursor) -> list[dict[str, Any]]:
-    cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
 
 
 def log_event(
@@ -95,7 +88,7 @@ def intake_pending(limit: int = 50, *, exclude_source: str | None = None) -> lis
         "AND source IS NOT ? ORDER BY ingested_at, rowid LIMIT ?",
         (exclude_source, limit),
     )
-    return _rows_as_dicts(cur)
+    return rows_as_dicts(cur)
 
 
 def intake_mark(

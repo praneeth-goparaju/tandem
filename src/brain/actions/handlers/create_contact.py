@@ -5,7 +5,10 @@ import re
 import uuid
 from typing import Any
 
+import httpx
+
 from src.brain.actions.outcomes import (
+    ambiguous_failure,
     failure_from_exception,
     is_retryable_http_status,
     retryable_failure,
@@ -106,14 +109,22 @@ def _execute_sync(payload: dict[str, Any]) -> dict[str, Any]:
         with carddav_http_client() as client:
             ab = carddav_addressbook_url(client)
             target = assert_icloud_host(f"{ab.rstrip('/')}/{uid}.vcf")
-            resp = client.put(
-                target,
-                content=vcard,
-                headers={
-                    "Content-Type": "text/vcard; charset=utf-8",
-                    "If-None-Match": "*",
-                },
-            )
+            try:
+                resp = client.put(
+                    target,
+                    content=vcard,
+                    headers={
+                        "Content-Type": "text/vcard; charset=utf-8",
+                        "If-None-Match": "*",
+                    },
+                )
+            except httpx.TransportError as e:
+                unsent = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                if action_id or unsent:
+                    raise  # nothing was stored, or a retry sends the same card again
+                return ambiguous_failure(
+                    f"iCloud did not answer ({type(e).__name__}); look in Contacts before trying again"
+                )
     except ICloudNotConfigured as e:
         return {"ok": False, "result": str(e)}
     except Exception as e:  # noqa: BLE001

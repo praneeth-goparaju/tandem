@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
@@ -19,6 +18,7 @@ from src.brain.occasions.models import (
     Tier,
     VoiceFile,
 )
+from src.brain.slug import slugify
 from src.orchestrator import config
 
 DOSSIER_DIR = "12 - People"
@@ -180,15 +180,11 @@ def effective_cadence(person: Person) -> str | None:
     return TIER_CADENCE.get(person.tier)
 
 
-def _slugify(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-") or "person"
-
-
 def add_person(name: str, *, e164: str | None = None, tier: Tier = "close",
                in_scope: bool = False) -> Person:
     with _people_to_change() as pf:
         ids = {p.id for p in pf.people}
-        base = _slugify(name)
+        base = slugify(name, "person")
         pid, n = base, 2
         while pid in ids:
             pid = f"{base}-{n}"

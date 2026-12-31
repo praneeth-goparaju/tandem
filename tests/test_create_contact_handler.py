@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import vobject
 
@@ -124,3 +125,29 @@ def test_carddav_412_is_idempotent_for_queue_retry() -> None:
 
     assert result["ok"] is True
     assert "idempotent retry" in result["result"]
+
+
+@pytest.mark.parametrize(
+    ("error", "action", "outcome"),
+    [
+        (httpx.ReadTimeout("slow"), {}, "ambiguous"),
+        (httpx.ReadTimeout("slow"), {"_action_id": "a1"}, "retryable"),
+        (httpx.ConnectError("offline"), {}, "retryable"),
+    ],
+)
+def test_a_contact_that_may_have_been_stored_is_not_created_again(error, action, outcome) -> None:
+    client = MagicMock()
+    client.put.side_effect = error
+
+    @contextlib.contextmanager
+    def factory():
+        yield client
+
+    with patch("src.brain.mcp.tools._icloud.carddav_http_client", factory), patch(
+        "src.brain.mcp.tools._icloud.carddav_addressbook_url",
+        return_value="https://contacts.icloud.com/card/",
+    ):
+        result = asyncio.run(execute({"full_name": "Jane Doe"} | action))
+
+    assert result["ok"] is False
+    assert [name for name in ("ambiguous", "retryable") if result.get(name)] == [outcome]

@@ -998,7 +998,7 @@ def record_event(*, actor: str, action: str, subject: str = "", detail: str = ""
     conn.commit()
 
 
-def _rows_as_dicts(cursor: sqlite3.Cursor) -> list[dict]:
+def rows_as_dicts(cursor: sqlite3.Cursor) -> list[dict]:
     keys = [column[0] for column in cursor.description]
     return [dict(zip(keys, row, strict=True)) for row in cursor.fetchall()]
 
@@ -1035,7 +1035,7 @@ def record_media(
 
 
 def get_media(media_id: str) -> dict | None:
-    rows = _rows_as_dicts(get_db().execute("SELECT * FROM media WHERE id=?", (media_id,)))
+    rows = rows_as_dicts(get_db().execute("SELECT * FROM media WHERE id=?", (media_id,)))
     return rows[0] if rows else None
 
 
@@ -1091,7 +1091,7 @@ def upsert_follow_up(
 
 
 def get_follow_up(follow_up_id: str) -> dict | None:
-    rows = _rows_as_dicts(
+    rows = rows_as_dicts(
         get_db().execute("SELECT * FROM follow_ups WHERE id=?", (follow_up_id,))
     )
     return rows[0] if rows else None
@@ -1105,7 +1105,7 @@ def list_follow_ups(*, status: str | None = None, since: str | None = None) -> l
         "ORDER BY first_seen, id",
         (status, status, since, since),
     )
-    return _rows_as_dicts(cursor)
+    return rows_as_dicts(cursor)
 
 
 def update_follow_up(
@@ -1191,7 +1191,7 @@ def due_reminders(now: str) -> list[dict]:
         "AND reminded_at IS NULL AND status IN ('open', 'raised') ORDER BY remind_at, id",
         (now,),
     )
-    return _rows_as_dicts(cursor)
+    return rows_as_dicts(cursor)
 
 
 def claim_reminder(follow_up_id: str, now: str) -> bool:
@@ -1261,7 +1261,7 @@ def night_items(night_of: str) -> list[dict]:
     cursor = get_db().execute(
         "SELECT * FROM follow_ups WHERE night_of=? ORDER BY first_seen, id", (night_of,)
     )
-    return [_decoded_follow_up(row) for row in _rows_as_dicts(cursor)]
+    return [_decoded_follow_up(row) for row in rows_as_dicts(cursor)]
 
 
 def raised_follow_ups() -> list[dict]:
@@ -1269,14 +1269,14 @@ def raised_follow_ups() -> list[dict]:
     cursor = get_db().execute(
         "SELECT * FROM follow_ups WHERE status='raised' ORDER BY first_seen, id"
     )
-    return [_decoded_follow_up(row) for row in _rows_as_dicts(cursor)]
+    return [_decoded_follow_up(row) for row in rows_as_dicts(cursor)]
 
 
 def follow_ups_by_ids(ids: list[str]) -> list[dict]:
     """The items with these ids, in the order given, with `action_ids` as a list."""
     found = {}
     for follow_up_id in ids:
-        rows = _rows_as_dicts(get_db().execute("SELECT * FROM follow_ups WHERE id=?", (follow_up_id,)))
+        rows = rows_as_dicts(get_db().execute("SELECT * FROM follow_ups WHERE id=?", (follow_up_id,)))
         if rows:
             found[follow_up_id] = _decoded_follow_up(rows[0])
     return [found[follow_up_id] for follow_up_id in ids if follow_up_id in found]
@@ -1303,7 +1303,7 @@ def set_card_detail_ts(card_id: int, detail_ts: str) -> None:
 
 
 def get_card(card_id: int) -> dict | None:
-    rows = _rows_as_dicts(get_db().execute("SELECT * FROM morning_cards WHERE id=?", (card_id,)))
+    rows = rows_as_dicts(get_db().execute("SELECT * FROM morning_cards WHERE id=?", (card_id,)))
     if not rows:
         return None
     return {**rows[0], "card": json.loads(rows[0]["card"])}
@@ -1317,7 +1317,7 @@ def set_card_payload(card_id: int, card: dict) -> None:
 
 def handled_cards(since: str) -> list[dict]:
     """Cards created at or after `since` that the owner pressed Done, Tomorrow or Drop on, newest first."""
-    rows = _rows_as_dicts(get_db().execute(
+    rows = rows_as_dicts(get_db().execute(
         "SELECT place, status, created, card FROM morning_cards "
         "WHERE status IN ('done', 'later', 'dropped') AND created >= ? "
         "AND json_extract(card, '$.area') != '' ORDER BY created DESC, id DESC",

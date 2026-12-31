@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -175,15 +176,11 @@ def _run_bounded(
             daemon=True,
         ),
     ]
-    for reader in readers:
-        reader.start()
+    writer = threading.Thread(target=_send, args=(process.stdin, request), daemon=True)
+    for thread in (writer, *readers):
+        thread.start()
 
     try:
-        try:
-            process.stdin.write(request)
-            process.stdin.close()
-        except BrokenPipeError:
-            pass
         try:
             returncode = process.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired as exc:
@@ -191,14 +188,20 @@ def _run_bounded(
             process.wait()
             raise BackendTimeoutError(f"backend exceeded {timeout_seconds:g} seconds") from exc
     finally:
-        if not process.stdin.closed:
-            process.stdin.close()
-        for reader in readers:
-            reader.join(timeout=1)
+        for thread in (writer, *readers):
+            thread.join(timeout=1)
 
     if overflow.is_set():
         raise BackendError("backend output exceeded the configured limit")
     return _Completed(returncode=returncode, stdout=bytes(stdout))
+
+
+def _send(stream: BinaryIO, request: bytes) -> None:
+    """Write the request in a thread, so that a child that does not read it runs into the time limit."""
+    with contextlib.suppress(OSError):
+        stream.write(request)
+    with contextlib.suppress(OSError):
+        stream.close()
 
 
 def _drain_bounded(

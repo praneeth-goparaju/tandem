@@ -236,6 +236,45 @@ def test_list_completed_returns_completed_only(ar) -> None:
     assert [t["content"] for t in pending] == ["Open thing"]
 
 
+@_needs_pyobjc
+def test_the_list_with_exactly_that_name_wins(ar) -> None:
+    mgr, store = ar
+    store._cals = [FakeCalendar("Career Family"), FakeCalendar("Career")]
+    asyncio.run(mgr.add("Send CV", project="career"))
+    assert store.saved[-1].calendar().title() == "Career"
+
+
+def test_a_due_date_that_cannot_be_read_creates_nothing(ar) -> None:
+    mgr, store = ar
+    with pytest.raises(ValueError, match="tomorrow 18:00"):
+        asyncio.run(mgr.add("Call the bank", due="tomorrow 18:00"))
+    assert store.saved == []
+
+
+@_needs_pyobjc
+def test_the_due_time_is_right_when_the_mac_is_in_another_time_zone(monkeypatch) -> None:
+    import time
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from Foundation import NSCalendar, NSTimeZone
+
+    from src.brain.actions.alarms import due_date_components
+
+    nine = datetime(2027, 1, 15, 9, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    with monkeypatch.context() as patched:
+        patched.setenv("TZ", "Asia/Kolkata")
+        time.tzset()
+        NSTimeZone.resetSystemTimeZone()
+        try:
+            due = NSCalendar.currentCalendar().dateFromComponents_(due_date_components(nine))
+        finally:
+            patched.undo()
+            time.tzset()
+            NSTimeZone.resetSystemTimeZone()
+    assert due.timeIntervalSince1970() == nine.timestamp()
+
+
 def test_dedup_and_add_skips_the_same_pending_task(isolated_db) -> None:
     from src.brain.plugins.tasks._dedup import dedup_and_add
 

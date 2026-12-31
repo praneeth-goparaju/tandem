@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 def _summary(steps=None, rhr=None, **extra):
     base = {
@@ -597,3 +599,47 @@ def test_weight_and_muscle_mass_are_stored_in_kilograms(isolated_db):
 
     row = garmin_sync._fetch_day(Scale(), "2026-10-14")
     assert (row["weight_kg"], row["muscle_mass_kg"], row["bmi"]) == (78.5, 35.2, 24.1)
+
+
+def _days_asked(isolated_db, monkeypatch, stamp: str | None) -> int:
+    from src.orchestrator import garmin_sync
+
+    asked = []
+    monkeypatch.setattr(garmin_sync, "run_once", lambda **kw: asked.append(kw["days_back"]) or {})
+    if stamp:
+        conn = isolated_db.get_db()
+        conn.execute("INSERT INTO daemon_state(key, value) VALUES('last_garmin_sync', ?)", (stamp,))
+        conn.commit()
+    garmin_sync.sync_now(today="2026-12-31")
+    return asked[0]
+
+
+@pytest.mark.parametrize(
+    ("stamp", "days"),
+    [
+        (None, 7),
+        ("2026-12-30T06:00:00Z", 7),
+        ("2026-12-19T06:00:00Z", 13),
+        ("2026-06-01T06:00:00Z", 31),
+        ("not a time", 7),
+    ],
+)
+def test_a_sync_reads_everything_since_the_last_one_that_worked(isolated_db, monkeypatch, stamp, days):
+    assert _days_asked(isolated_db, monkeypatch, stamp) == days
+
+
+def test_an_outage_with_two_empty_answers_is_not_a_success(isolated_db):
+    from src.orchestrator import garmin_sync
+
+    class Down(FakeGarmin):
+        def __getattribute__(self, name):
+            if name.startswith("get_") and name not in ("get_floors", "get_hydration_data"):
+                def fail(*_args, **_kwargs):
+                    raise ConnectionError("down")
+                return fail
+            return super().__getattribute__(name)
+
+    with pytest.raises(RuntimeError, match="no day could be read"):
+        garmin_sync.sync_now(garmin=Down({}), today="2026-08-20")
+    stamp = isolated_db.get_db().execute("SELECT 1 FROM daemon_state WHERE key='last_garmin_sync'")
+    assert stamp.fetchone() is None

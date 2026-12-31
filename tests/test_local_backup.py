@@ -194,3 +194,46 @@ def test_the_reason_of_a_failure_is_kept_for_the_alert_and_removed_after_a_succe
     monkeypatch.setenv("BRAIN_VAULT_HISTORY", str(history))
     assert local_backup.main([]) == 0
     assert local_backup.last_error(database) is None
+
+
+def test_the_database_is_copied_although_the_vault_needs_the_owner(setup):
+    vault, history, database = setup
+    (vault / "note.md").unlink()
+
+    with pytest.raises(local_backup.BackupError, match="no notes"):
+        local_backup.run_backup(vault=vault, database=database, history=history)
+
+    assert len(list((database.parent / "backups").glob("vault-*.db"))) == 1
+    assert not local_backup.stamp_path(database).exists()
+
+
+def test_a_stopped_git_leaves_no_lock_for_the_next_run(setup, monkeypatch):
+    vault, history, database = setup
+    run = subprocess.run
+
+    def too_slow(command, **kwargs):
+        (history / "index.lock").touch()
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(local_backup.subprocess, "run", too_slow)
+    with pytest.raises(local_backup.BackupError, match="longer than 600 seconds"):
+        local_backup.run_backup(vault=vault, database=database, history=history)
+
+    monkeypatch.setattr(local_backup.subprocess, "run", run)
+    assert local_backup.run_backup(vault=vault, database=database, history=history).startswith(
+        "vault committed"
+    )
+
+
+def test_a_repository_inside_the_vault_is_named_and_not_passed_as_saved(setup):
+    vault, history, database = setup
+    inner = vault / "project"
+    inner.mkdir()
+    (inner / "code.md").write_text("inner\n")
+    git = ["git", "-C", str(inner), "-c", "user.name=t", "-c", "user.email=t@localhost"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "one"]):
+        subprocess.run([*git, *command], check=True)
+
+    with pytest.raises(local_backup.BackupError, match="Git repositories of their own.*project"):
+        local_backup.run_backup(vault=vault, database=database, history=history)
+    assert commits(history) == 0

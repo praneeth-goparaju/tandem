@@ -43,6 +43,7 @@ def _title_signature(title: str, n: int = 3) -> str:
 
 
 PRICE_TOLERANCE_EUR = 10_000
+AREA_TOLERANCE_SQM = 3
 
 
 def _is_same_property(a: Listing, b: Listing) -> bool:
@@ -51,6 +52,10 @@ def _is_same_property(a: Listing, b: Listing) -> bool:
     if abs(a.price_eur - b.price_eur) > PRICE_TOLERANCE_EUR:
         return False
     if a.postcode and b.postcode and a.postcode != b.postcode:
+        return False
+    if a.sqm and b.sqm and abs(a.sqm - b.sqm) > AREA_TOLERANCE_SQM:
+        return False
+    if a.rooms and b.rooms and a.rooms != b.rooms:
         return False
     sig_a = _title_signature(a.title)
     sig_b = _title_signature(b.title)
