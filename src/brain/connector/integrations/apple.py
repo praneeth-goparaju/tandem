@@ -52,6 +52,7 @@ from src.brain.mcp.tool_registry import all_tools
 from src.brain.mcp.tools import _icloud as _icloud_creds
 from src.brain.mcp.tools import icloud_read as _icloud_read  # noqa: F401  (registers the tools)
 from src.brain.mcp.tools import mail_ops
+from src.brain.mcp.tools.icloud_read import REMINDERS_CUT_NOTE
 from src.gateway.backend import BackendError, BridgeSettings, CommandBackend
 from src.gateway.profiles import load_profile
 
@@ -190,11 +191,16 @@ _NOTE_CALENDAR = re.compile(r"^NOTE: .*?\bcalendar \[([^\]]*)\]")
 
 
 def _reminder_lines(text: str, allowed: tuple[str, ...]) -> list[str]:
-    """The reminder lines of a ``reminders_list`` answer whose list is in ``allowed``."""
+    """The reminder lines of a ``reminders_list`` answer whose list is in ``allowed``.
+
+    The note that the answer was cut names no list, so it stays.
+    """
     kept = []
     for line in text.splitlines():
         found = _REMINDER_LIST.match(line)
-        if found is not None and _allowed(found.group(1), allowed):
+        if line.startswith(REMINDERS_CUT_NOTE) or (
+            found is not None and _allowed(found.group(1), allowed)
+        ):
             kept.append(line)
     return kept
 

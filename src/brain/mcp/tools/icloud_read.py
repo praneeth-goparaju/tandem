@@ -495,10 +495,16 @@ async def mail_search(args):
             if status != "OK":
                 return _err(f"IMAP SEARCH failed: {data!r}")
             uids = (data[0] or b"").split()
-            uids = uids[-limit:][::-1]  # newest first, capped
             if not uids:
                 return _ok(f"No mail in {mailbox} matching {search_term}.")
+            found = len(uids)
+            uids = _newest_first(m, uids)[:limit]
             rows: list[str] = []
+            if found > len(uids):
+                rows.append(
+                    f"{MAIL_CUT_NOTE} showing the newest {len(uids)} of {found} matching messages in "
+                    f"{mailbox}; narrow the search to see others."
+                )
             for uid in uids:
                 row = _fetch_envelope(m, uid)
                 if row:
@@ -510,6 +516,35 @@ async def mail_search(args):
         return _err(f"IMAP error: {e}")
     except Exception as e:  # noqa: BLE001
         return _err(f"mail_search failed: {type(e).__name__}: {e}")
+
+
+MAIL_CUT_NOTE = "NOTE:"
+_MAX_DATED_UIDS = 2000
+_DATED_UIDS_PER_FETCH = 500
+_FETCHED_UID_RE = re.compile(rb"\bUID (\d+)\b")
+
+
+def _newest_first(m: imaplib.IMAP4_SSL, uids: list[bytes]) -> list[bytes]:
+    """`uids` by the date each message was received, newest first.
+
+    A UID follows the order in which mail was put into the mailbox. In Archive that
+    is the order of archiving, not of the mail, so the highest UIDs are not the
+    newest mail. Of more than 2000 hits only the last filed ones are looked at.
+    """
+    uids = uids[-_MAX_DATED_UIDS:]
+    received: dict[bytes, float] = {}
+    for start in range(0, len(uids), _DATED_UIDS_PER_FETCH):
+        chunk = uids[start:start + _DATED_UIDS_PER_FETCH]
+        status, data = m.uid("FETCH", b",".join(chunk).decode("ascii"), "(INTERNALDATE)")
+        if status != "OK":
+            raise RuntimeError(f"the dates of the messages could not be read: {data!r}")
+        for item in data or []:
+            line = b" ".join(item) if isinstance(item, tuple) else item
+            uid = _FETCHED_UID_RE.search(line or b"")
+            when = imaplib.Internaldate2tuple(line) if uid else None
+            if uid and when:
+                received[uid.group(1)] = datetime(*when[:6]).timestamp()
+    return sorted(uids, key=lambda uid: (received.get(uid, 0.0), int(uid)), reverse=True)
 
 
 def _quote_mailbox(name: str) -> str:
@@ -687,6 +722,8 @@ def _decode_part(part: email.message.Message) -> str:
         "List Apple Reminders entries. By default returns only incomplete "
         "reminders across all lists. Each line shows: list / title / due / "
         "priority / identifier (use that with reminders_get for full detail). "
+        "Open reminders come first, by due time; completed ones follow, last "
+        "completed first. A NOTE line says when the list was cut. "
         "First call may pause briefly while macOS shows the EventKit access "
         "prompt — once granted the daemon doesn't ask again."
     ),
@@ -735,21 +772,35 @@ async def reminders_list(args):
         _log.warning("EventKit reminder fetch timed out after 10s")
         return _err("EventKit fetch timed out")
 
-    rows: list[str] = []
-    for r in _ordered_for_listing(bucket["items"], _reminder_due_local)[:limit]:
-        rows.append(_format_reminder_line(r))
-    if not rows:
+    ordered = _ordered_for_listing(
+        [r for r in bucket["items"] if not r.isCompleted()], _reminder_due_local
+    ) + sorted(
+        (r for r in bucket["items"] if r.isCompleted()),
+        key=lambda r: _local_time(r.completionDate()) or _LONG_AGO,
+        reverse=True,
+    )
+    if not ordered:
         return _ok("No reminders found.")
+    rows = [_format_reminder_line(r) for r in ordered[:limit]]
+    if len(ordered) > limit:
+        rows.append(f"{REMINDERS_CUT_NOTE} only the first {limit} reminders are listed; there are more.")
     return _ok("\n".join(rows))
+
+
+REMINDERS_CUT_NOTE = "NOTE:"
+_LONG_AGO = datetime.min.replace(tzinfo=UTC)
+
+
+def _local_time(ns_date) -> datetime | None:
+    if ns_date is None:
+        return None
+    return datetime.fromtimestamp(float(ns_date.timeIntervalSince1970()), tz=UTC).astimezone()
 
 
 def _reminder_due_local(r) -> datetime | None:
     """A reminder's due time in local time, or None when it has none."""
     components = r.dueDateComponents()
-    due_date = components.date() if components is not None else None
-    if due_date is None:
-        return None
-    return datetime.fromtimestamp(float(due_date.timeIntervalSince1970()), tz=UTC).astimezone()
+    return _local_time(components.date()) if components is not None else None
 
 
 def _ordered_for_listing(items: list[Any], due_of: Callable[[Any], datetime | None]) -> list[Any]:
@@ -776,10 +827,13 @@ def _format_reminder_line(r) -> str:
     due = local_due.strftime("%Y-%m-%d %H:%M (local time)") if local_due else "—"
     priority = int(r.priority() or 0)
     ident = str(r.calendarItemIdentifier())
-    completed = "✓" if r.isCompleted() else "•"
+    mark, done = "•", ""
+    if r.isCompleted():
+        when = _local_time(r.completionDate())
+        mark, done = "✓", f"| completed={when:%Y-%m-%d %H:%M} " if when else ""
     return (
-        f"{completed} {_bracket(list_name)} | title={_bracket(title)} "
-        f"| due={due} | alarms={len(list(r.alarms() or []))} "
+        f"{mark} {_bracket(list_name)} | title={_bracket(title)} "
+        f"| due={due} {done}| alarms={len(list(r.alarms() or []))} "
         f"| p={priority} | id={_bracket(ident)}"
     )
 

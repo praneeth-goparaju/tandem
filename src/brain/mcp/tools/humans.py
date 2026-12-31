@@ -363,13 +363,16 @@ async def humans_meetings(args):
     from src.brain.occasions import calendar_people
 
     scope = args.get("scope") or "today"
+    try:
+        found, missing = calendar_people.meetings(scope)
+    except calendar_people.CalendarUnavailable as exc:
+        return _err(str(exc))
     meetings = [
-        {**meeting, "summary": _bracket(meeting.get("summary"))}
-        for meeting in calendar_people.meetings(scope)
+        {**meeting, "summary": _bracket(meeting.get("summary"))} for meeting in found
     ]
     return _ok(
         json.dumps(
-            {"scope": scope, "meetings": meetings},
+            {"scope": scope, "meetings": meetings, **({"notes": missing} if missing else {})},
             indent=2,
             ensure_ascii=False,
         )

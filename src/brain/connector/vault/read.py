@@ -4,7 +4,9 @@ These are the plain functions behind the ``vault_search``, ``vault_read`` and
 ``vault_list`` tools. Every path from a chat goes through ``resolve_in_vault``; reading and listing use
 ``check_readable``, which also refuses hidden paths.
 
-Search is a substring match on lines of Markdown notes. Both the query and each
+Search is a substring match on lines of Markdown notes. Only when no line holds
+the query as it was typed does it look for lines, and then for notes, that hold
+every word of it in any order. Both the query and each
 line are normalised to NFC and case-folded, so ``führerschein`` finds
 ``Führerschein`` whether the note was stored in NFC or NFD, while
 ``fuhrerschein`` does not. Folders and files whose name starts with ``.`` are
@@ -37,6 +39,11 @@ FRONTMATTER_FENCE = "---"
 DAY = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 
 
+AS_TYPED = "as typed"
+WORDS_IN_LINE = "every word in one line"
+WORDS_IN_NOTE = "every word in one note or its file name"
+
+
 class NotDownloaded(Exception):
     """The note exists only as an iCloud placeholder and is not on this Mac yet."""
 
@@ -58,6 +65,7 @@ class SearchResult:
     total: int  # every hit in the vault, also the ones left out of ``matches``
     left_out: tuple[str, ...] = ()  # whose notes were not searched
     not_read: int = 0  # notes only in iCloud, or that could not be opened
+    found_by: str = AS_TYPED
 
 
 @dataclass
@@ -127,7 +135,12 @@ def _has_field(text: str, field: tuple[str, str]) -> bool:
     key, wanted = field
     if key not in data:
         return False
-    return _nfc(str(data[key])) == _nfc(wanted)
+    value = data[key]
+    return any(
+        _fold(str(item)) == _fold(wanted)
+        for item in (value if isinstance(value, list) else [value])
+        if not isinstance(item, (list, dict))
+    )
 
 
 def _placeholders(
@@ -229,9 +242,14 @@ def search(
 
     ``folder`` limits the search to one vault folder, or to one note when it is a
     note's path; ``NoSuchFolder`` is raised when it is neither. ``field`` keeps
-    only notes whose frontmatter has that key with that value; a note whose
-    frontmatter cannot be parsed never matches. A folder whose own path has a
-    part starting with ``.`` is not searched.
+    only notes whose frontmatter has that key with that value, or with a list
+    that holds it, ignoring case; a note whose frontmatter cannot be parsed
+    never matches. A folder whose own path has a part starting with ``.`` is
+    not searched.
+
+    When no line contains ``query`` as typed, the lines that hold all its words
+    are returned, and when there are none, one line of every note that holds
+    them all, counting its file name. ``found_by`` says which of the three it was.
 
     At most ``limit`` matches are returned, shared out by ``_shares``; a note
     that has more hits than its share shows its last ones, because new entries
@@ -256,7 +274,10 @@ def search(
     one_note = start.is_file() and start.name.endswith(NOTE_SUFFIX)
     if not one_note and not start.is_dir():
         raise NoSuchFolder(folder)
-    notes: list[tuple[date, list[Match]]] = []
+    words = list(dict.fromkeys(wanted.split()))
+    found: dict[str, list[tuple[date, list[Match]]]] = {
+        AS_TYPED: [], WORDS_IN_LINE: [], WORDS_IN_NOTE: [],
+    }
     skipped: dict[str, None] = {}
     not_read = 0 if one_note else _placeholders(start, root, leave_out)
     for path in [start] if one_note else _note_files(start, root):
@@ -281,14 +302,41 @@ def search(
             ]
         else:
             hits = [Match(path=rel, line=1, text=_nfc(lines[0].rstrip("\r\n")) if lines else "")]
-        if hits:
-            notes.append((_note_day(path, text), hits))
+        look = wanted and not hits and not found[AS_TYPED]
+        in_line, in_note = _word_hits(rel, lines, words) if look else ([], [])
+        for how, lines_found in (
+            (AS_TYPED, hits), (WORDS_IN_LINE, in_line), (WORDS_IN_NOTE, in_note),
+        ):
+            if lines_found:
+                found[how].append((_note_day(path, text), lines_found))
+    found_by = next((how for how, notes in found.items() if notes), AS_TYPED)
+    notes = found[found_by]
     notes.sort(key=lambda note: note[0], reverse=True)  # stable: one day's notes stay in path order
     counts = [len(hits) for _, hits in notes]
     matches: list[Match] = []
     for (_, hits), share in zip(notes, _shares(counts, limit), strict=True):
         matches.extend(hits[len(hits) - share :])
-    return SearchResult(matches, sum(counts), tuple(skipped), not_read)
+    return SearchResult(matches, sum(counts), tuple(skipped), not_read, found_by)
+
+
+def _word_hits(rel: str, lines: list[str], words: list[str]) -> tuple[list[Match], list[Match]]:
+    """The lines that hold every word; and, when the note and its file name hold them all
+    together, the one line with the most of them."""
+    in_line: list[Match] = []
+    best, most, missing = 0, 0, set(words)
+    for index, line in enumerate(lines):
+        folded = _fold(line)
+        present = {word for word in words if word in folded}
+        missing -= present
+        if len(present) > most:
+            best, most = index, len(present)
+        if len(present) == len(words):
+            in_line.append(Match(path=rel, line=index + 1, text=_nfc(line.rstrip("\r\n"))))
+    name = _fold(PurePosixPath(rel).stem)
+    if any(word not in name for word in missing):
+        return in_line, []
+    text = _nfc(lines[best].rstrip("\r\n")) if lines else ""
+    return in_line, [Match(path=rel, line=best + 1, text=text)]
 
 
 def _within(lines: list[str], max_chars: int) -> tuple[str, int, bool]:

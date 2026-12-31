@@ -90,6 +90,21 @@ def test_build_vevent_all_day_uses_date_not_datetime() -> None:
     assert not isinstance(cal.vevent.dtstart.value, datetime)
 
 
+@pytest.mark.parametrize(
+    ("times", "reason"),
+    [
+        ({"start": "2026-05-12T15:00", "end": "2026-05-12T14:00"}, "ends before it starts"),
+        ({"start": "2026-05-12", "end": "2026-05-13"}, "start has no clock time"),
+        ({"start": "2026-05-12T15:00", "end": "2026-05-12"}, "end has no clock time"),
+        ({"start": "2026-05-12", "end": "2026-05-12", "all_day": True}, "day after its last day"),
+        ({"start": "2026-05-12", "end": "2026-05-11", "all_day": True}, "ends before it starts"),
+    ],
+)
+def test_build_vevent_refuses_times_that_make_no_event(times, reason) -> None:
+    with pytest.raises(ValueError, match=reason):
+        _build_vevent({"summary": "x", **times}, "uid-1")
+
+
 def test_build_vevent_optional_fields_omitted_when_absent() -> None:
     ics = _build_vevent(_payload(), uid="x")
     cal = vobject.readOne(ics)

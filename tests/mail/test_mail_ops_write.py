@@ -225,6 +225,23 @@ def test_a_batch_archives_every_message_over_one_session(monkeypatch):
     assert sum(1 for c in sessions[0].commands if c[:2] == ("uid", "MOVE")) == 3
 
 
+def test_archive_names_the_message_it_moved(fake_icloud):
+    outcome = asyncio.run(mail_ops.archive_message("icloud", "99"))
+
+    assert "from=[Sender <sender@example.com>]" in outcome
+    assert "subject=[Hello]" in outcome
+
+
+def test_archive_of_a_uid_that_is_not_in_the_mailbox_changes_nothing(fake_icloud):
+    original_uid = fake_icloud.uid
+    fake_icloud.uid = lambda *args: ("OK", [None]) if args[0] == "FETCH" else original_uid(*args)
+
+    with pytest.raises(RuntimeError, match="uid=99 not found in INBOX"):
+        asyncio.run(mail_ops.archive_message("icloud", "99"))
+
+    assert [c[0] for c in fake_icloud.commands] == ["select"]
+
+
 def test_one_bad_message_does_not_stop_the_rest_of_the_batch(fake):
     results = mail_ops._archive_messages_sync("gmail", "INBOX", [("41", None), ("not-a-uid", None), ("43", None)])
     assert isinstance(results[1][1], ValueError)

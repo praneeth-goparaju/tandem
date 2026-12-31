@@ -89,7 +89,7 @@ vault tools on `/mcp` and 6 on `/mcp/limited`.
 
 | Tool | What it does | Full | Limited | Setting |
 |---|---|---|---|---|
-| `vault_search` | Search words, folder or frontmatter; returns matching lines, capped. | yes | yes | Always allow |
+| `vault_search` | Search words, folder or frontmatter; returns matching lines, capped. When no line has the query as typed, it lists the lines with every word, or else the notes with every word, and says so. | yes | yes | Always allow |
 | `vault_read` | Read a note or a line range; returns a content hash. | yes | yes | Always allow |
 | `vault_list` | List a folder. | yes | yes | Always allow |
 | `vault_append` | Add to the end of a note or under a heading; creates today's daily note from the template, filling its `{{date}}` fields. | yes | yes | Always allow |

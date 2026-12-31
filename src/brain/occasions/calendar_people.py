@@ -11,50 +11,44 @@ from src.orchestrator import config
 _log = logging.getLogger(__name__)
 
 
-def _parse_event(ev) -> tuple[str, str, str]:
-    import vobject
-
-    try:
-        cal = ev.icalendar_instance if hasattr(ev, "icalendar_instance") else vobject.readOne(ev.data)
-    except Exception:  # noqa: BLE001
-        return "", "", ""
-    for ve in getattr(cal, "vevent_list", []):
-        summ = getattr(ve, "summary", None)
-        s = getattr(ve, "dtstart", None)
-        e = getattr(ve, "dtend", None)
-        return (
-            (summ.value if summ else ""),
-            (str(s.value) if s else ""),
-            (str(e.value) if e else ""),
-        )
-    return "", "", ""
+class CalendarUnavailable(RuntimeError):
+    """The calendar could not be read, so "no meetings" would be a guess."""
 
 
-def _fetch_events(d_from: date, d_to: date) -> list[dict]:
+def _fetch_events(d_from: date, d_to: date) -> tuple[list[dict], list[str]]:
+    """The events, and a sentence for each part of the calendar that could not be read."""
     from src.brain.mcp.tools._icloud import ICloudNotConfigured, caldav_client
+    from src.brain.mcp.tools.icloud_read import _event_summary_times
 
     try:
         cals = caldav_client().principal().calendars()
     except ICloudNotConfigured:
-        return []
+        return [], []
     except Exception as e:  # noqa: BLE001
         _log.warning("calendar fetch failed: %s: %s", type(e).__name__, e)
-        return []
+        raise CalendarUnavailable(f"the calendar could not be read: {type(e).__name__}") from e
 
     zone = ZoneInfo(config.TIMEZONE)
     start = datetime.combine(d_from, time.min, tzinfo=zone).astimezone(UTC)
     end = datetime.combine(d_to, time.min, tzinfo=zone).astimezone(UTC)
     out: list[dict] = []
+    missing: list[str] = []
     for cal in cals:
         try:
             evs = cal.search(start=start, end=end, event=True, expand=True)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            _log.warning("calendar search failed: %s: %s", type(e).__name__, e)
+            missing.append("a calendar could not be read, so its meetings are missing here")
             continue
         for ev in evs:
-            summary, start_value, end_value = _parse_event(ev)
-            if summary:
-                out.append({"summary": summary, "start": start_value, "end": end_value})
-    return out
+            try:
+                summary, start_value, end_value = _event_summary_times(ev)
+            except Exception as e:  # noqa: BLE001
+                _log.warning("skipping unreadable event: %s: %s", type(e).__name__, e)
+                missing.append("an event could not be read and is missing here")
+                continue
+            out.append({"summary": summary, "start": start_value, "end": end_value})
+    return out, missing
 
 
 def _first_name(name: str | None) -> str:
@@ -87,8 +81,8 @@ def match_people_in_events(events: list[dict], people) -> list[dict]:
     return out
 
 
-def meetings(scope: str = "today") -> list[dict]:
+def meetings(scope: str = "today") -> tuple[list[dict], list[str]]:
     today = store.local_date()
     d = {"tomorrow": today + timedelta(days=1), "yesterday": today - timedelta(days=1)}.get(scope, today)
-    events = _fetch_events(d, d + timedelta(days=1))
-    return match_people_in_events(events, store.load_people().people)
+    events, missing = _fetch_events(d, d + timedelta(days=1))
+    return match_people_in_events(events, store.load_people().people), missing

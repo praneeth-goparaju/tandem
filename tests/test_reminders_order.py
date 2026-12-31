@@ -29,9 +29,12 @@ class _Calendar:
 
 
 class _Reminder:
-    def __init__(self, title: str, due: datetime | None) -> None:
+    def __init__(
+        self, title: str, due: datetime | None, completed: datetime | None = None
+    ) -> None:
         self._title = title
         self._due = due
+        self._completed = completed
 
     def title(self) -> str:
         return self._title
@@ -40,7 +43,10 @@ class _Reminder:
         return _Calendar()
 
     def isCompleted(self) -> bool:  # noqa: N802
-        return False
+        return self._completed is not None
+
+    def completionDate(self) -> _Date | None:  # noqa: N802
+        return None if self._completed is None else _Date(self._completed)
 
     def priority(self) -> int:
         return 0
@@ -102,3 +108,42 @@ def test_limit_one_returns_the_overdue_reminder(monkeypatch) -> None:
     text = result["content"][0]["text"]
     assert "last week" in text
     assert "tomorrow" not in text
+
+
+def _store(items: list[_Reminder]) -> Any:
+    class Store:
+        def calendarsForEntityType_(self, kind):  # noqa: N802
+            return [_Calendar()]
+
+        def predicateForRemindersInCalendars_(self, calendars):  # noqa: N802
+            return object()
+
+        def fetchRemindersMatchingPredicate_completion_(self, predicate, callback):  # noqa: N802
+            callback(items)
+
+    return Store
+
+
+def test_completed_reminders_follow_the_open_ones_last_completed_first(monkeypatch) -> None:
+    old = [
+        _Reminder(f"old {n}", NOW - timedelta(days=400), NOW - timedelta(days=300 + n))
+        for n in range(3)
+    ]
+    items = [*old, _Reminder("yesterday", None, NOW - timedelta(days=1)), *_three()]
+    monkeypatch.setattr(icloud_read, "eventkit_store", _store(items))
+
+    result = asyncio.run(icloud_read.reminders_list({"include_completed": True, "limit": 5}))
+
+    lines = result["content"][0]["text"].splitlines()
+    titles = [line.split("title=[")[1].split("]")[0] for line in lines[:-1]]
+    assert titles == ["last week", "tomorrow", "no due", "yesterday", "old 0"]
+    assert "| completed=2026-11-17 " in lines[3] and "completed=" not in lines[0]
+    assert lines[-1] == "NOTE: only the first 5 reminders are listed; there are more."
+
+
+def test_a_complete_list_has_no_note(monkeypatch) -> None:
+    monkeypatch.setattr(icloud_read, "eventkit_store", _store(_three()))
+
+    result = asyncio.run(icloud_read.reminders_list({"include_completed": True, "limit": 3}))
+
+    assert "NOTE" not in result["content"][0]["text"]

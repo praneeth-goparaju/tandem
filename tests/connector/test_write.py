@@ -107,6 +107,27 @@ def test_append_heading_ignores_code_blocks_and_frontmatter(vault: Path) -> None
     )
 
 
+@pytest.mark.parametrize(
+    "block",
+    [
+        "```npm install```",
+        "````\n```\n# install\n```\n````",
+        "```\n```js\n# install\n```",
+        "~~~\n```\n# install\n~~~",
+    ],
+)
+def test_append_finds_the_heading_after_any_code_block(vault: Path, block: str) -> None:
+    note = vault / "Notes" / "Setup.md"
+    note.write_text(f"{block}\n\n## Tasks\n- one\n\n## Other\n", encoding="utf-8")
+
+    append(vault, "Notes/Setup.md", "- two", heading="Tasks")
+    append(vault, "Notes/Setup.md", "- three", heading="install")
+
+    assert note.read_text(encoding="utf-8") == (
+        f"{block}\n\n## Tasks\n- one\n\n- two\n\n## Other\n\n## install\n\n- three\n"
+    )
+
+
 def test_append_missing_heading_added_at_end(vault: Path) -> None:
     append(vault, "Household.md", "- Car service", heading="Car")
     text = (vault / "Household.md").read_text(encoding="utf-8")

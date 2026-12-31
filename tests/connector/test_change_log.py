@@ -533,6 +533,34 @@ def test_main_writes_the_note_and_a_second_run_leaves_it_alone(
     assert note.read_text(encoding="utf-8") == "edited by hand\n"
 
 
+def test_a_write_after_the_backup_of_the_evening_is_not_listed_as_outside_the_next_day(
+    configured: Callable[..., ConnectorConfig], backup: Backup
+) -> None:
+    config = configured()
+    _write_audit(
+        config.data_dir / "audit",
+        "2026-11",
+        [
+            _line("2026-11-17T22:55:00+00:00", "vault_append", "Notes/Late.md", person="owner"),
+            _line("2026-11-18T22:55:00+00:00", "vault_append", "Notes/Outside.md", person="owner"),
+        ],
+    )
+    backup.write("Notes/Late.md", "one")
+    backup.write("Notes/Outside.md", "one")
+    backup.commit("2026-11-17T23:50:00+01:00")
+    backup.write("Notes/Late.md", "two")
+    backup.write("Notes/Outside.md", "two")
+    backup.commit("2026-11-18T23:50:00+01:00")
+
+    assert main(["--day", "2026-11-18", "--backup-repo", str(backup.repo)]) == 0
+
+    text = (config.vault_path / "Change Log" / "2026-11-18.md").read_text(encoding="utf-8")
+    through, outside = text.split("## Changed outside the connector")
+    assert "[[Notes/Late]]" not in outside
+    assert "[[Notes/Outside]]" in outside
+    assert "[[Notes/Late]]" not in through
+
+
 def test_main_with_a_missing_backup_repository_still_writes_the_note(
     tmp_path: Path, configured: Callable[..., ConnectorConfig]
 ) -> None:

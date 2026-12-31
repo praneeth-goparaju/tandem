@@ -582,3 +582,12 @@ def test_calendar_schemas_say_a_time_without_an_offset_is_local() -> None:
     for name in ("calendar_create", "calendar_update"):
         start = _by_name()[name].schema["properties"]["start"]["description"]
         assert "without an offset" in start, name
+
+
+def test_vault_search_says_when_the_words_stand_in_another_order(env: ToolEnv) -> None:
+    (env.vault / "Notes" / "2026-12-01.md").write_text("zebra with paint\n", encoding="utf-8")
+
+    lines = _run(env, "vault_search", {"query": "paint zebra"}).split("\n")
+
+    assert lines[0].startswith("No line has these words as you typed them. Below: every word in one line.")
+    assert "Notes/2026-12-01.md:1: zebra with paint" in lines

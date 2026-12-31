@@ -45,7 +45,9 @@ from src.brain.connector.vault.read import (
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*$")
-_FENCES = ("```", "~~~")
+# A code block opens with three or more of one mark. After backticks no other backtick may
+# follow on the line: ```like this``` is text.
+_FENCE = re.compile(r"(`{3,})[^`]*$|(~{3,})")
 
 
 class NameExists(Exception):
@@ -116,12 +118,12 @@ def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
     for index in range(start, len(lines)):
         stripped = lines[index].strip()
         if fence is not None:
-            if stripped.startswith(fence):
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
                 fence = None
             continue
-        opening = next((mark for mark in _FENCES if stripped.startswith(mark)), None)
+        opening = _FENCE.match(stripped)
         if opening is not None:
-            fence = opening
+            fence = opening.group(1) or opening.group(2)
             continue
         match = _HEADING.match(lines[index].rstrip("\r\n"))
         if match:

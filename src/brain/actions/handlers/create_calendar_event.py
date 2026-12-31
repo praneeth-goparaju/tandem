@@ -64,6 +64,28 @@ def add_alert(vev, summary: str, start, minutes: int) -> None:
         trigger.isNative = False
 
 
+def _is_plain_date(text: str) -> bool:
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _start_and_end(payload: dict[str, Any]) -> tuple[Any, Any]:
+    all_day = bool(payload.get("all_day"))
+    if not all_day:
+        for field in ("start", "end"):
+            if _is_plain_date(payload[field]):
+                raise ValueError(f"{field} has no clock time; add one, or set all_day")
+    start, end = (_parse_dt(payload[field], all_day) for field in ("start", "end"))
+    if all_day and end == start:
+        raise ValueError("the end of an all-day event is the day after its last day")
+    if end < start:
+        raise ValueError("the event ends before it starts")
+    return start, end
+
+
 def _build_vevent(payload: dict[str, Any], uid: str) -> str:
     import vobject
 
@@ -74,10 +96,9 @@ def _build_vevent(payload: dict[str, Any], uid: str) -> str:
     vev.add("uid").value = uid
     vev.add("summary").value = payload["summary"]
 
-    all_day = bool(payload.get("all_day"))
-    start = _parse_dt(payload["start"], all_day)
+    start, end = _start_and_end(payload)
     vev.add("dtstart").value = start
-    vev.add("dtend").value = _parse_dt(payload["end"], all_day)
+    vev.add("dtend").value = end
 
     if payload.get("location"):
         vev.add("location").value = payload["location"]

@@ -67,6 +67,8 @@ LOOK_BACK_DAYS = 90
 NOT_IN_LOG = "(note not in the log)"
 ACTIONS_PREFIX = "Actions: "
 _GIT_TIMEOUT_SECONDS = 60
+# The files are read a little before the commit gets its time.
+_BACKUP_TAKES = timedelta(minutes=5)
 
 _WORDING = {
     "vault_append": "added to",
@@ -217,7 +219,12 @@ def through_connector(
     note. Lines before people existed, and lines with no person, belong to the person with the
     empty address prefix.
     """
-    start, end = _bounds(day, zone)
+    return _changes_between(audit_dir, *_bounds(day, zone), zone, people)
+
+
+def _changes_between(
+    audit_dir: Path, start: datetime, end: datetime, zone: ZoneInfo, people: Sequence[Person]
+) -> list[Change]:
     entries = _read_entries(audit_dir, start - timedelta(days=LOOK_BACK_DAYS), end)
     root = _root_key(people)
     changes = []
@@ -267,6 +274,35 @@ def _commit_before(repo: Path, moment: datetime) -> str:
     return done.stdout.strip()
 
 
+def _compared_backups(repo: Path, day: date, zone: tzinfo) -> tuple[str, str]:
+    """The last backup before ``day`` and the last one of ``day``; empty when there is none."""
+    start, end = _bounds(day, zone)
+    return _commit_before(repo, start), _commit_before(repo, end)
+
+
+def _commit_time(repo: Path, commit: str) -> datetime | None:
+    done = _git(repo, "show", "-s", "--format=%ct", commit) if commit else None
+    if done is None or done.returncode != 0 or not done.stdout.strip().isdigit():
+        return None
+    return datetime.fromtimestamp(int(done.stdout.strip()), tz=ZoneInfo("UTC"))
+
+
+def between_backups(
+    audit_dir: Path, repo: Path, day: date, zone: ZoneInfo, *, people: Sequence[Person] = ()
+) -> list[Change] | None:
+    """The writes through the connector between the two backups ``outside_connector`` compares for ``day``.
+
+    The backup runs before midnight, so a later write is in the next day's comparison. None
+    when one of the two backups is missing.
+    """
+    if not repo.is_dir():
+        return None
+    before, last = (_commit_time(repo, commit) for commit in _compared_backups(repo, day, zone))
+    if before is None or last is None:
+        return None
+    return _changes_between(audit_dir, before - _BACKUP_TAKES, last, zone, people)
+
+
 def _hidden(path: str) -> bool:
     return any(part.startswith(".") for part in path.split("/"))
 
@@ -290,9 +326,8 @@ def outside_connector(
     """
     if not backup_repo.is_dir():
         return []
-    start, end = _bounds(day, zone or datetime.now().astimezone().tzinfo or ZoneInfo("UTC"))
-    before = _commit_before(backup_repo, start)
-    last = _commit_before(backup_repo, end)
+    local = zone or datetime.now().astimezone().tzinfo or ZoneInfo("UTC")
+    before, last = _compared_backups(backup_repo, day, local)
     if not before or not last or before == last:
         return []
     done = _git(backup_repo, "diff", "--name-status", "-z", "--no-renames", before, last)
@@ -401,12 +436,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if on_disk_path(note).exists():
         return 0
     changes = through_connector(config.data_dir / AUDIT_DIR, day, zone, people=config.people)
+    compared = between_backups(
+        config.data_dir / AUDIT_DIR, args.backup_repo, day, zone, people=config.people
+    ) or []
     connector_notes = {
         change.note
-        for change in changes
+        for change in compared
         if change.tool != "open_item_add" and change.note != NOT_IN_LOG
     }
-    made = sum(1 for change in changes if change.tool == "open_item_add")
+    made = sum(1 for change in compared if change.tool == "open_item_add")
     outside = outside_connector(
         args.backup_repo,
         day,
