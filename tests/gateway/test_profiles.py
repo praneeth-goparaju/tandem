@@ -116,3 +116,20 @@ def test_every_offered_tool_exists_in_the_brain() -> None:
     for name in ("read", "trusted", "scheduled"):
         env = {"BRAIN_MCP_PROFILE": name, "BRAIN_MCP_ALLOW_WRITES": "1"}
         assert load_profile(env).tool_names <= registered, name
+
+
+def test_what_a_routine_stores_is_marked_as_outside_content(isolated_db) -> None:
+    """Each gateway call is its own process, so nothing else knows that mail was read before."""
+    import asyncio
+
+    from src.brain.mcp.pi_bridge import _call
+
+    environment = {"BRAIN_MCP_PROFILE": "scheduled", "BRAIN_MCP_ALLOW_WRITES": "1"}
+    result = asyncio.run(_call({
+        "name": "store_finding", "allowed": ["store_finding"],
+        "caller_context": load_profile(environment).caller_context,
+        "arguments": {"category": "FYI", "title": "From a mail"},
+    }))
+    assert not result["is_error"], result
+    assert isolated_db.get_db().execute("SELECT from_outside FROM findings").fetchone() == (1,)
+    assert load_profile({}).caller_context["outside_content"] is True

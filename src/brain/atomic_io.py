@@ -6,6 +6,8 @@ import hashlib
 import os
 import secrets
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 _PRIVATE_FILE_MODE = 0o600
@@ -285,6 +287,11 @@ def read_regular_bytes(path: Path) -> bytes:
         return handle.read()
 
 
+def read_regular_text_exact(path: Path) -> str:
+    """The text with its own line endings, for a file whose hash is compared or that is written back."""
+    return read_regular_bytes(path).decode("utf-8")
+
+
 def regular_file_sha256(path: Path) -> str | None:
     """Hash a regular file, returning ``None`` only when it is absent."""
     try:
@@ -293,6 +300,22 @@ def regular_file_sha256(path: Path) -> str | None:
         return None
     with os.fdopen(fd, "rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+@contextmanager
+def exclusive_lock(path: Path) -> Iterator[None]:
+    """Hold the lock file beside ``path`` while reading, changing and writing it back."""
+    ensure_real_directory(path.parent)
+    lock_path = path.with_name(f".{path.name}.lock")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing unsafe lock file: {lock_path.name}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def commit_staged_if_sha256(

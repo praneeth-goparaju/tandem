@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -11,6 +12,9 @@ from src.brain.plugins.base import TaskCreateOutcomeUnknown
 log = logging.getLogger("brain.plugins.tasks.todoist")
 
 _BASE = "https://api.todoist.com/api/v1"
+_PAGE = 200  # the most Todoist gives at once
+_MAX_PAGES = 25
+_TIME = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def _token() -> str:
@@ -85,22 +89,37 @@ class TodoistTaskManager:
             return {"id": str(data.get("id")), "url": data.get("url")}
 
     async def list_pending(self, *, project: str | None = None) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {}
-        if project:
-            params["project_id"] = project
-        async with _client() as client:
-            resp = await client.get(f"{_BASE}/tasks", headers=_headers(), params=params)
-            resp.raise_for_status()
-            return resp.json().get("results", resp.json()) or []
+        params = {"project_id": project} if project else {}
+        return await _all_pages("tasks", "results", params)
 
     async def list_completed(
         self, *, since_hours: int = 24, limit: int = 50
     ) -> list[dict[str, Any]]:
-        async with _client() as client:
-            resp = await client.get(
-                f"{_BASE}/tasks/completed",
-                headers=_headers(),
-                params={"limit": limit},
-            )
+        now = datetime.now(UTC)
+        params = {
+            "since": (now - timedelta(hours=since_hours)).strftime(_TIME),
+            "until": now.strftime(_TIME),
+        }
+        return await _all_pages("tasks/completed/by_completion_date", "items", params, limit=limit)
+
+
+async def _all_pages(
+    path: str, field: str, params: dict[str, str], *, limit: int | None = None
+) -> list[dict[str, Any]]:
+    """Every row of a Todoist list, or the first ``limit``. A list cut short is an error."""
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    async with _client() as client:
+        for _ in range(_MAX_PAGES):
+            size = _PAGE if limit is None else min(_PAGE, limit - len(rows))
+            query: dict[str, Any] = {**params, "limit": size}
+            if cursor:
+                query["cursor"] = cursor
+            resp = await client.get(f"{_BASE}/{path}", headers=_headers(), params=query)
             resp.raise_for_status()
-            return resp.json().get("items", [])
+            page = resp.json()
+            rows += page.get(field) or []
+            cursor = page.get("next_cursor")
+            if not cursor or (limit is not None and len(rows) >= limit):
+                return rows if limit is None else rows[:limit]
+    raise RuntimeError(f"Todoist has more tasks than {_MAX_PAGES * _PAGE}; the list was not read")

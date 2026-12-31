@@ -65,3 +65,48 @@ def test_org_added_when_missing() -> None:
     org_val = v.org.value
     org_str = org_val[0] if isinstance(org_val, list) else org_val
     assert org_str == "Acme"
+
+
+def test_punctuation_and_line_breaks_are_escaped_once() -> None:
+    v = _load()
+    _patch_vcard(v, {"org": "X, Y; Z", "title": "Boss, big", "note": "one\ntwo"})
+
+    again = vobject.readOne(v.serialize())
+
+    assert again.org.value == ["X, Y; Z"]
+    assert again.title.value == "Boss, big"
+    assert again.note.value == "one\ntwo"
+
+
+_FULL_VCARD = _BASE_VCARD.replace("N:Doe;Jane;;;", "N:Doe;Jane;Maria;Dr.;Jr.")
+
+
+def test_a_new_first_name_keeps_the_other_parts_of_the_name() -> None:
+    v = vobject.readOne(_FULL_VCARD)
+    _patch_vcard(v, {"given_name": "Janet"})
+    name = vobject.readOne(v.serialize()).n.value
+    assert (name.family, name.given, name.additional, name.prefix, name.suffix) == (
+        "Doe", "Janet", "Maria", "Dr.", "Jr.",
+    )
+
+
+def test_a_second_try_after_a_lost_answer_adds_nothing_twice() -> None:
+    v = _load()
+    change = {
+        "add_emails": ["extra@example.org"],
+        "add_tels": ["+49 170 1234567"],
+        "note_append": "Met at the fair, wants a call\nnext week",
+    }
+    _patch_vcard(v, change)
+    again = vobject.readOne(v.serialize())
+    _patch_vcard(again, change)
+
+    assert [e.value for e in again.email_list] == ["jane@example.com", "extra@example.org"]
+    assert [t.value for t in again.tel_list] == ["+10000000000", "+49 170 1234567"]
+    assert again.note.value == "initial\nMet at the fair, wants a call\nnext week"
+
+
+def test_an_address_or_number_written_differently_is_the_same() -> None:
+    v = _load()
+    _patch_vcard(v, {"add_emails": ["Jane@Example.com"], "add_tels": ["+1 (000) 000-0000"]})
+    assert len(v.email_list) == len(v.tel_list) == 1

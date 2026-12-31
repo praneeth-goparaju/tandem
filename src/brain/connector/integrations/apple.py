@@ -186,6 +186,7 @@ def _refused(call: Call, kind: str, allowed: tuple[str, ...]) -> str:
 
 
 _REMINDER_LIST = re.compile(r"^\S+ \[([^\]]*)\] \| title=")
+_NOTE_CALENDAR = re.compile(r"^NOTE: .*?\bcalendar \[([^\]]*)\]")
 
 
 def _reminder_lines(text: str, allowed: tuple[str, ...]) -> list[str]:
@@ -199,9 +200,18 @@ def _reminder_lines(text: str, allowed: tuple[str, ...]) -> list[str]:
 
 
 def _event_lines(text: str, allowed: tuple[str, ...]) -> list[str]:
-    """The event lines of a ``calendar_list_events`` answer whose calendar is in ``allowed``."""
+    """The lines of a ``calendar_list_events`` answer that are about a calendar in ``allowed``.
+
+    These are its events, and the ``NOTE:`` lines that say events are missing, except the
+    ones that name another calendar.
+    """
     kept = []
     for line in text.splitlines():
+        if line.startswith("NOTE: "):
+            about = _NOTE_CALENDAR.match(line)
+            if about is None or _allowed(about.group(1), allowed):
+                kept.append(line)
+            continue
         parts = line.split(" | ")
         if len(parts) >= 3 and _allowed(parts[1], allowed):
             kept.append(line)
@@ -278,7 +288,9 @@ async def _calendar_list(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
         if text.lstrip().startswith("ERROR:"):
             return text
         lines.extend(_event_lines(text, (name,)))
-    return "\n".join(sorted(lines)) if lines else "No events found."
+    listed = sorted(line for line in lines if not line.startswith("NOTE: "))
+    notes = [line for line in dict.fromkeys(lines) if line.startswith("NOTE: ")]
+    return "\n".join([*(listed or ["No events found."]), *notes])
 
 
 def local_time(value: str, zone: ZoneInfo) -> str:
@@ -533,7 +545,8 @@ class AppleCalendar(_AppleIntegration):
                 name="calendar_update",
                 description=(
                     "Change the time, title, place, details or alert of one calendar event; it never "
-                    "deletes or cancels an event."
+                    "deletes or cancels an event. A new start alone keeps the length. A repeating "
+                    "event is changed only as a whole, with whole_series set to true."
                 ),
                 schema=object_schema(
                     {
@@ -546,6 +559,12 @@ class AppleCalendar(_AppleIntegration):
                         "location": string_schema("New place."),
                         "description": string_schema("New details."),
                         "alert_minutes": _ALERT,
+                        "whole_series": {
+                            "type": "boolean",
+                            "description": (
+                                "True only after the person agreed to change every occurrence."
+                            ),
+                        },
                     },
                     ["event_url"],
                 ),

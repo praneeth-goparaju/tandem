@@ -34,7 +34,7 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from src.brain.mcp._common import _bounded_int, _bracket, _err, _ok, _wrap_external
@@ -42,6 +42,7 @@ from src.brain.mcp._common import _bounded_int, _bracket, _err, _ok, _wrap_exter
 _log = logging.getLogger(__name__)
 
 from src.brain.mcp.tool_registry import brain_tool
+from src.brain.mcp.tools._html_text import html_to_text
 from src.brain.mcp.tools._icloud import (
     CARDDAV_NS,
     ICloudNotConfigured,
@@ -158,7 +159,7 @@ def _local_day_window(d_from: date, d_to: date) -> tuple[datetime, datetime]:
                 "whole day. Default: today + 7."
             )},
             "calendar_name": {"type": "string", "description": "Optional case-insensitive calendar name filter."},
-            "limit": {"type": "integer", "description": "Cap on returned events. Default 100."},
+            "limit": {"type": "integer", "description": "Cap on returned events, earliest first. Default 100. A NOTE line says when some were left out."},
         },
     },
 )
@@ -172,7 +173,7 @@ async def calendar_list_events(args):
         if d_to < d_from:
             return _err("date_to must not be before date_from")
         cal_filter = (args.get("calendar_name") or "").strip().lower()
-        limit = int(args.get("limit") or 100)
+        limit = max(int(args.get("limit") or 100), 1)
     except (ValueError, TypeError) as e:
         return _err(str(e))
 
@@ -187,7 +188,8 @@ async def calendar_list_events(args):
 
     start_dt, end_dt = _local_day_window(d_from, d_to)
 
-    rows: list[str] = []
+    rows: list[tuple[datetime, str]] = []
+    notes: list[str] = []
     for cal in calendars:
         cal_name = (cal.name or "").strip()
         if cal_filter and cal_filter not in cal_name.lower():
@@ -199,26 +201,43 @@ async def calendar_list_events(args):
                 "calendar search skipped for %r: %s: %s",
                 cal_name, type(e).__name__, e,
             )
-            rows.append(f"[{cal_name}: (skipped: see logs)]")
+            notes.append(
+                f"NOTE: the calendar {_bracket(cal_name)} could not be read, "
+                "so its events are missing here."
+            )
             continue
         for ev in events:
             try:
-                rows.append(_format_event_line(ev, cal_name))
+                rows.append((_event_instant(ev, start_dt), _format_event_line(ev, cal_name)))
             except Exception as e:  # noqa: BLE001
                 _log.warning(
                     "malformed event in %r: %s: %s",
                     cal_name, type(e).__name__, e,
                 )
-                rows.append(f"[{cal_name}: malformed event (skipped: see logs)]")
-            if len(rows) >= limit:
-                break
-        if len(rows) >= limit:
-            break
+                notes.append(
+                    f"NOTE: an event in the calendar {_bracket(cal_name)} could not be read "
+                    "and is missing here."
+                )
 
-    if not rows:
+    if not rows and not notes:
         return _ok(f"No events between {d_from} and {d_to}.")
+    # Cut only after every calendar was read, so a full one cannot hide the next.
     rows.sort()
-    return _ok("\n".join(rows[:limit]))
+    if len(rows) > limit:
+        notes.append(
+            f"NOTE: showing the first {limit} of {len(rows)} events. "
+            "Ask for fewer days or one calendar to see the rest."
+        )
+    return _ok("\n".join([*(line for _, line in rows[:limit]), *notes]))
+
+
+def _event_instant(ev, unknown: datetime) -> datetime:
+    """When the event starts, to put events from different time zones in order."""
+    try:
+        start = datetime.fromisoformat(_event_summary_times(ev)[1])
+    except ValueError:
+        return unknown
+    return start if start.tzinfo is not None else start.replace(tzinfo=unknown.tzinfo)
 
 
 def _format_event_line(ev, cal_name: str) -> str:
@@ -309,13 +328,9 @@ async def calendar_get_event(args):
     except ValueError as e:
         return _err(str(e))
     try:
-        client = caldav_client()
-        # Fetch directly via DAV.
-        from caldav import Event
+        from src.brain.actions.handlers.update_calendar_event import _event_at
 
-        # caldav's dynamic export is typed as object rather than a class.
-        event_cls = cast(Any, Event)
-        event = event_cls(client=client, url=url)
+        event = _event_at(caldav_client(), url)
         event.load()
     except ICloudNotConfigured as e:
         return _err(str(e))
@@ -638,7 +653,7 @@ def _extract_body(msg: email.message.Message) -> str:
     if plain:
         return "\n".join(plain).strip()
     if html:
-        return _strip_html("\n".join(html)).strip()
+        return html_to_text("\n".join(html))
     return ""
 
 
@@ -659,14 +674,6 @@ def _decode_part(part: email.message.Message) -> str:
         return payload.decode(charset, errors="replace")
     except LookupError:
         return payload.decode("utf-8", errors="replace")
-
-
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_WS_RE = re.compile(r"\s+")
-
-
-def _strip_html(s: str) -> str:
-    return _WS_RE.sub(" ", _HTML_TAG_RE.sub(" ", s)).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -1154,19 +1161,17 @@ def today_events(day: date) -> list[tuple[str, str]]:
         for ev in cal.search(start=start_dt, end=end_dt, event=True, expand=True):
             summary, start_str, _end = _event_summary_times(ev)
             try:
+                if "T" not in start_str:  # datetime.fromisoformat reads a plain date as 00:00
+                    if date.fromisoformat(start_str) == day:
+                        found.append(("all day", summary))
+                    continue
                 start = datetime.fromisoformat(start_str)
             except ValueError:
-                try:
-                    start_day = date.fromisoformat(start_str[:10])
-                except ValueError:
-                    continue
-                if start_day == day:
-                    found.append(("all day", summary))
                 continue
             local = start.astimezone() if start.tzinfo else start
             if local.date() == day:
                 found.append((local.strftime("%H:%M"), summary))
-    return sorted(set(found))
+    return sorted(set(found), key=lambda event: (event[0] != "all day", event))
 
 
 def reminders_due_on(day: date) -> list[tuple[str, str]]:

@@ -870,3 +870,79 @@ def test_an_edit_from_before_the_upgrade_can_be_undone(vault: Path, tmp_path: Pa
     undo(vault, store, "old-edit")
 
     assert note.read_text(encoding="utf-8") == original
+
+
+def test_note_is_unchanged_when_the_undo_row_cannot_be_recorded(
+    vault: Path, store: UndoStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = vault / "Household.md"
+    before = note.read_bytes()
+
+    def fail(*args: object, **kwargs: object) -> str:
+        raise sqlite3.OperationalError("disk is full")
+
+    monkeypatch.setattr(store, "record", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        apply_edit(
+            vault,
+            store,
+            "Household.md",
+            "- Renew passport",
+            "- Passport renewed",
+            _sha(note),
+            REASON,
+            mail_read_recently=False,
+        )
+    assert note.read_bytes() == before
+
+
+def test_held_edit_stays_and_note_is_unchanged_when_the_undo_row_cannot_be_recorded(
+    vault: Path, store: UndoStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = vault / "Household.md"
+    before = note.read_bytes()
+    held = apply_edit(
+        vault,
+        store,
+        "Household.md",
+        "- Renew passport",
+        "- Passport renewed",
+        _sha(note),
+        REASON,
+        mail_read_recently=True,
+    )
+    assert held.held_id is not None
+
+    def fail(*args: object, **kwargs: object) -> str:
+        raise sqlite3.OperationalError("disk is full")
+
+    monkeypatch.setattr(store, "record", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        confirm_held(vault, store, held.held_id)
+    assert note.read_bytes() == before
+    assert store.take_held(held.held_id).rel == "Household.md"
+
+
+def test_no_undo_row_is_left_when_the_note_cannot_be_written(
+    vault: Path, store: UndoStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = vault / "Household.md"
+    before = note.read_bytes()
+
+    def fail(path: Path, data: str, expected_hash: str | None) -> str:
+        raise StaleVersion("Household.md changed after it was read")
+
+    monkeypatch.setattr(edit, "coordinated_write", fail)
+    with pytest.raises(StaleVersion):
+        apply_edit(
+            vault,
+            store,
+            "Household.md",
+            "- Renew passport",
+            "- Passport renewed",
+            _sha(note),
+            REASON,
+            mail_read_recently=False,
+        )
+    assert note.read_bytes() == before
+    assert store.edits_since(datetime.now(UTC) - timedelta(hours=1)) == 0

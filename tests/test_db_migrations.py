@@ -545,3 +545,19 @@ def test_migration_17_creates_media_and_follow_ups(isolated_db):
     assert follow_cols[:11] == ["id", "source", "ref", "asked_by", "place", "summary", "status",
                                 "first_seen", "last_raised", "research", "dedupe_key"]
     assert conn.execute("SELECT 1 FROM schema_migrations WHERE version=17").fetchone()
+
+
+def test_garmin_weights_stored_in_grams_become_kilograms_once() -> None:
+    conn = sqlite3.connect(":memory:")
+    _init_schema(conn)
+    conn.execute("DELETE FROM schema_migrations WHERE name='garmin-weight-in-kilograms'")
+    conn.executemany(
+        "INSERT INTO garmin_days (date, weight_kg, muscle_mass_kg, synced_at) VALUES (?, ?, ?, '')",
+        [("2026-10-01", 78500.0, 35200.0), ("2026-10-02", 78.4, None), ("2026-10-03", None, 35200.0)],
+    )
+    conn.commit()
+
+    _init_schema(conn)
+
+    rows = conn.execute("SELECT weight_kg, muscle_mass_kg FROM garmin_days ORDER BY date").fetchall()
+    assert rows == [(78.5, 35.2), (78.4, None), (None, 35.2)]

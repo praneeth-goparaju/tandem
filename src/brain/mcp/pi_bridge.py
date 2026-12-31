@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from typing import Any
 
@@ -11,6 +12,12 @@ def _load_specs() -> dict[str, Any]:
     from src.brain.mcp.server import load_brain_tools
 
     return {spec.name: spec for spec in load_brain_tools()}
+
+
+def _switched_off(name: str) -> str | None:
+    from src.orchestrator.runners.run_guard import feature_denial
+
+    return feature_denial(name, os.environ)
 
 
 def _content(result: Any) -> list[dict[str, Any]]:
@@ -46,6 +53,9 @@ async def _call(payload: dict[str, Any]) -> dict[str, Any]:
     spec = _load_specs().get(name)
     if spec is None:
         return {"is_error": True, "content": [{"type": "text", "text": "unknown tool"}]}
+    switched_off = _switched_off(name)
+    if switched_off:
+        return {"is_error": True, "content": [{"type": "text", "text": switched_off}]}
     caller = parse_caller_context(payload.get("caller_context"))
     if caller is None:
         return {
@@ -77,7 +87,10 @@ def main() -> None:
     output: Any
     if args.operation == "list":
         output = [
-            {"name": spec.name, "description": spec.description, "input_schema": spec.input_schema}
+            {
+                "name": spec.name, "description": spec.description, "input_schema": spec.input_schema,
+                **({"switched_off": True} if _switched_off(spec.name) else {}),
+            }
             for spec in specs.values()
         ]
     else:

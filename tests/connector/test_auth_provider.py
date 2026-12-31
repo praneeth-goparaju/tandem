@@ -36,7 +36,12 @@ from starlette.testclient import TestClient
 
 from src.brain.connector.auth.login import login_routes
 from src.brain.connector.auth.provider import VaultOAuthProvider, set_password, totp_setup
-from src.brain.connector.auth.store import MAX_IDLE_CLIENTS, AuthStore
+from src.brain.connector.auth.store import (
+    MAX_IDLE_CLIENTS,
+    MAX_PENDING,
+    MAX_PENDING_PER_CLIENT,
+    AuthStore,
+)
 from src.brain.connector.auth.throttle import Throttle
 from src.brain.connector.config import DEFAULT_REDIRECT_URIS, ConnectorConfig
 from src.brain.connector.people import Person
@@ -573,6 +578,31 @@ def test_idle_client_registrations_are_capped(tmp_path: Path) -> None:
     assert _rows(db_path, "clients") == MAX_IDLE_CLIENTS + 1
 
 
+def test_sign_ins_that_strangers_start_are_capped(tmp_path: Path) -> None:
+    """Anyone can register and start sign-ins, so neither may grow without an end."""
+    db_path = tmp_path / "auth.db"
+    store = AuthStore(db_path)
+    for client in range(MAX_PENDING + 20):
+        store.add_client(f"c-{client}", "{}")
+        last = [
+            store.add_pending(f"c-{client}", "{}", "owner")
+            for _ in range(MAX_PENDING_PER_CLIENT + 3)
+        ]
+        assert store.get_pending(last[-1]) is not None
+        assert store.get_pending(last[0]) is None
+
+    assert _rows(db_path, "pending") == MAX_PENDING
+    assert _rows(db_path, "clients") <= MAX_PENDING + MAX_IDLE_CLIENTS + 1
+
+
+def test_one_client_that_starts_many_sign_ins_does_not_end_the_owners(tmp_path: Path) -> None:
+    store = AuthStore(tmp_path / "auth.db")
+    mine = store.add_pending("claude", "{}", "owner")
+    for _ in range(MAX_PENDING * 2):
+        store.add_pending("stranger", "{}", "owner")
+    assert store.get_pending(mine) is not None
+
+
 def test_mail_reads_are_kept_and_expire(tmp_path: Path) -> None:
     clock = Clock()
     store = AuthStore(tmp_path / "auth.db", clock=clock)
@@ -653,7 +683,7 @@ def test_a_version_1_auth_db_is_upgraded_and_its_token_kept(tmp_path: Path) -> N
     store.adopt("alex")
 
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     row = store.get_token("old-a", "access")
     assert row is not None
     assert (row.person, row.sign_in_id, row.resource) == ("alex", "sign-in-1", FULL)
@@ -842,3 +872,136 @@ def test_the_single_owner_signs_in_as_owner(tmp_path: Path) -> None:
     client = _registered(provider)
     access = _access(provider, _tokens(provider, client).access_token)
     assert access is not None and access.subject == "owner"
+
+
+def _swap(
+    provider: VaultOAuthProvider, client: OAuthClientInformationFull, refresh_token: str | None
+) -> OAuthToken:
+    """Use ``refresh_token`` once and return the pair that replaces it."""
+    loaded = _refresh(provider, client, refresh_token)
+    assert loaded is not None
+    return asyncio.run(provider.exchange_refresh_token(client, loaded, loaded.scopes))
+
+
+def test_a_used_refresh_token_presented_again_cancels_its_sign_in(tmp_path: Path) -> None:
+    clock = Clock()
+    _, provider = _setup(tmp_path, clock)
+    client = _registered(provider)
+    first = _tokens(provider, client)
+    second = _swap(provider, client, first.refresh_token)
+    assert _access(provider, second.access_token) is not None
+
+    clock.now += timedelta(seconds=11)
+    assert _refresh(provider, client, first.refresh_token) is None
+
+    assert _access(provider, second.access_token) is None
+    assert _refresh(provider, client, second.refresh_token) is None
+
+
+def test_reuse_found_at_the_exchange_step_cancels_the_sign_in_too(tmp_path: Path) -> None:
+    clock = Clock()
+    _, provider = _setup(tmp_path, clock)
+    client = _registered(provider)
+    first = _tokens(provider, client)
+    old = _refresh(provider, client, first.refresh_token)
+    assert old is not None
+    second = asyncio.run(provider.exchange_refresh_token(client, old, old.scopes))
+
+    clock.now += timedelta(minutes=5)
+    with pytest.raises(TokenError) as reused:
+        asyncio.run(provider.exchange_refresh_token(client, old, old.scopes))
+
+    assert reused.value.error == "invalid_grant"
+    assert _access(provider, second.access_token) is None
+    assert _refresh(provider, client, second.refresh_token) is None
+
+
+def test_the_same_refresh_request_sent_twice_within_seconds_is_only_refused(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    _, provider = _setup(tmp_path, clock)
+    client = _registered(provider)
+    first = _tokens(provider, client)
+    second = _swap(provider, client, first.refresh_token)
+
+    clock.now += timedelta(seconds=3)
+    assert _refresh(provider, client, first.refresh_token) is None
+
+    assert _access(provider, second.access_token) is not None
+    assert _refresh(provider, client, second.refresh_token) is not None
+
+
+def test_reuse_cancels_only_the_sign_in_the_token_came_from(tmp_path: Path) -> None:
+    clock = Clock()
+    _, provider = _setup(tmp_path, clock)
+    client = _registered(provider)
+    first = _tokens(provider, client)
+    other = _tokens(provider, client, LIMITED)
+    _swap(provider, client, first.refresh_token)
+
+    clock.now += timedelta(minutes=1)
+    assert _refresh(provider, client, first.refresh_token) is None
+
+    assert _access(provider, other.access_token) is not None
+    assert _refresh(provider, client, other.refresh_token) is not None
+
+
+def test_a_refresh_token_that_was_never_issued_cancels_nothing(tmp_path: Path) -> None:
+    _, provider = _setup(tmp_path)
+    client = _registered(provider)
+    tokens = _tokens(provider, client)
+
+    assert _refresh(provider, client, "never-issued") is None
+
+    assert _access(provider, tokens.access_token) is not None
+
+
+def test_a_used_refresh_token_is_forgotten_once_it_would_have_expired(tmp_path: Path) -> None:
+    clock = Clock()
+    store, provider = _setup(tmp_path, clock)
+    client = _registered(provider)
+    first = _tokens(provider, client)
+    clock.now += timedelta(days=1)
+    second = _swap(provider, client, first.refresh_token)
+
+    clock.now += timedelta(days=29, seconds=1)
+    assert _refresh(provider, client, first.refresh_token) is None
+    assert _refresh(provider, client, second.refresh_token) is not None
+
+    _swap(provider, client, second.refresh_token)
+    assert _rows(store.db_path, "used_refresh") == 1
+
+
+def test_revoking_a_sign_in_forgets_its_used_refresh_tokens(tmp_path: Path) -> None:
+    store, provider = _setup(tmp_path)
+    client = _registered(provider)
+    second = _swap(provider, client, _tokens(provider, client).refresh_token)
+    assert _rows(store.db_path, "used_refresh") == 1
+
+    assert second.refresh_token is not None
+    store.revoke(second.refresh_token)
+
+    assert _rows(store.db_path, "used_refresh") == 0
+
+
+def test_an_auth_db_without_the_used_refresh_table_is_upgraded_and_nobody_is_signed_out(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    store, provider = _setup(tmp_path, clock)
+    client = _registered(provider)
+    tokens = _tokens(provider, client)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("DROP TABLE used_refresh")
+        conn.execute("PRAGMA user_version = 2")
+
+    store, provider = _setup(tmp_path, clock)
+
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert _access(provider, tokens.access_token) is not None
+    second = _swap(provider, client, tokens.refresh_token)
+    clock.now += timedelta(minutes=1)
+    assert _refresh(provider, client, tokens.refresh_token) is None
+    assert _access(provider, second.access_token) is None

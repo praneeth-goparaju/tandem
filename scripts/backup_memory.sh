@@ -1,6 +1,7 @@
 #!/bin/bash
 # Create an encrypted restic backup of the operational databases, Markdown
-# vault, and private user overlay. Databases are captured with SQLite's online
+# vault, private user overlay and the connector's undo store, audit log and
+# copies of deleted items. Databases are captured with SQLite's online
 # backup command so live WAL databases are never copied directly.
 #
 # Operator prerequisites:
@@ -9,8 +10,8 @@
 #   - set RESTIC_PASSWORD_FILE to a readable, mode-0600 password file;
 #   - keep both the repository and password recovery copy off this machine.
 #
-# The script resolves MEMORY_DB_PATH, VAULT_PATH, and USER_DIR through the
-# repository's Python configuration, including its .env file. Override them in
+# The script resolves MEMORY_DB_PATH, VAULT_PATH, USER_DIR and the BRAIN_BACKUP_*
+# settings through the repository's Python configuration, including its .env file. Override them in
 # the environment when backing up a non-default deployment. See
 # docs/RESTORE_DRILL.md before relying on this as a recovery path.
 
@@ -32,6 +33,17 @@ config_path() {
   "$BRAIN_PYTHON" -c "from src.orchestrator.config import $1; print($1)"
 }
 
+# A setting from the environment, or else from the repository's .env file.
+setting() {
+  "$BRAIN_PYTHON" -c 'import os, sys
+import src.orchestrator.config
+print(os.environ.get(sys.argv[1], ""))' "$1"
+}
+
+SKIP_VAULT="$(setting BRAIN_BACKUP_SKIP_VAULT)"
+SKIP_USER="$(setting BRAIN_BACKUP_SKIP_USER)"
+REQUIRE_HOUSING_DB="$(setting BRAIN_BACKUP_REQUIRE_HOUSING_DB)"
+
 DB="${MEMORY_DB_PATH:-$(config_path MEMORY_DB_PATH)}"
 HOUSING_DB="$(dirname -- "$DB")/housing.db"
 VAULT_DIR="${VAULT_PATH:-$(config_path VAULT_PATH)}"
@@ -39,11 +51,15 @@ USER_OVERLAY="${USER_DIR:-$(config_path USER_DIR)}"
 RESTIC_REPO="${RESTIC_REPOSITORY:-}"
 PASS_FILE="${RESTIC_PASSWORD_FILE:-}"
 SQLITE3_BIN="${SQLITE3_BIN:-$(command -v sqlite3 || true)}"
-BACKUP_STAMP_PATH="${BRAIN_BACKUP_STAMP_PATH:-$(dirname -- "$DB")/backup-success.stamp}"
+CONNECTOR_DATA="$(setting BRAIN_CONNECTOR_DATA)"
+CONNECTOR_DATA="${CONNECTOR_DATA:-$HOME/connector-data}"
+BACKUP_STAMP_PATH="$(setting BRAIN_BACKUP_STAMP_PATH)"
+BACKUP_STAMP_PATH="${BACKUP_STAMP_PATH:-$(dirname -- "$DB")/offsite-backup.stamp}"
 
 BACKUP_TMP_DIR=""
 SNAPSHOT=""
 HOUSING_SNAPSHOT=""
+CONNECTOR_COPY=""
 
 notify_failure() {
   if [ "${BRAIN_BACKUP_ALERT:-1}" = "0" ]; then
@@ -79,6 +95,9 @@ on_exit() {
   fi
   if [ -n "$HOUSING_SNAPSHOT" ]; then
     rm -f -- "$HOUSING_SNAPSHOT"
+  fi
+  if [ -n "$CONNECTOR_COPY" ]; then
+    rm -rf -- "$CONNECTOR_COPY"
   fi
   if [ -n "$BACKUP_TMP_DIR" ]; then
     rmdir -- "$BACKUP_TMP_DIR" 2>/dev/null || true
@@ -152,15 +171,15 @@ if [ -L "$HOUSING_DB" ]; then
   exit 1
 elif [ -e "$HOUSING_DB" ]; then
   require_private_file "$HOUSING_DB" "housing DB"
-elif [ "${BRAIN_BACKUP_REQUIRE_HOUSING_DB:-0}" = "1" ]; then
+elif [ "$REQUIRE_HOUSING_DB" = "1" ]; then
   echo "required housing DB not found at $HOUSING_DB" >&2
   exit 1
 fi
 
-if [ "${BRAIN_BACKUP_SKIP_VAULT:-0}" != "1" ]; then
+if [ "$SKIP_VAULT" != "1" ]; then
   require_private_directory "$VAULT_DIR" "vault directory"
 fi
-if [ "${BRAIN_BACKUP_SKIP_USER:-0}" != "1" ]; then
+if [ "$SKIP_USER" != "1" ]; then
   require_private_directory "$USER_OVERLAY" "private user overlay"
 fi
 
@@ -198,15 +217,38 @@ fi
 
 # 2. Encrypted backup. Vault and private overlay are required unless the
 # operator explicitly opts out; preflight above rejects missing/symlink roots.
-if [ "${BRAIN_BACKUP_SKIP_VAULT:-0}" != "1" ]; then
+if [ "$SKIP_VAULT" != "1" ]; then
   TARGETS+=("$VAULT_DIR")
 fi
-if [ "${BRAIN_BACKUP_SKIP_USER:-0}" != "1" ]; then
+if [ "$SKIP_USER" != "1" ]; then
   TARGETS+=("$USER_OVERLAY")
 fi
 
-restic -r "$RESTIC_REPO" backup --tag brain-nightly "${TARGETS[@]}"
-restic -r "$RESTIC_REPO" forget --tag brain-nightly \
+# 3. What the connector alone holds. auth.db stays out on purpose: it holds the
+# password hash and the one-time code secret, and a new sign-in replaces it.
+if [ -d "$CONNECTOR_DATA" ]; then
+  CONNECTOR_COPY="$BACKUP_TMP_DIR/connector-data"
+  mkdir "$CONNECTOR_COPY"
+  if [ -f "$CONNECTOR_DATA/undo.db" ]; then
+    "$SQLITE3_BIN" "$CONNECTOR_DATA/undo.db" ".backup $CONNECTOR_COPY/undo.db"
+    if [ "$("$SQLITE3_BIN" "$CONNECTOR_COPY/undo.db" "PRAGMA quick_check;")" != "ok" ]; then
+      echo "undo store snapshot failed SQLite quick_check; refusing upload" >&2
+      exit 1
+    fi
+  fi
+  for folder in audit deleted; do
+    if [ -d "$CONNECTOR_DATA/$folder" ]; then
+      cp -R "$CONNECTOR_DATA/$folder" "$CONNECTOR_COPY/$folder"
+    fi
+  done
+  TARGETS+=("$CONNECTOR_COPY")
+fi
+
+# The snapshots lie in a new temporary folder each night. Grouped by path, which
+# is restic's default, every night would be a group of its own and nothing would
+# ever be forgotten.
+restic -r "$RESTIC_REPO" backup --group-by host,tags --tag brain-nightly "${TARGETS[@]}"
+restic -r "$RESTIC_REPO" forget --group-by host,tags --tag brain-nightly \
   --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
 
 BACKUP_COMPLETED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"

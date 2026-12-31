@@ -26,6 +26,7 @@ log = logging.getLogger("brain.plugins.listener.slack")
 _REF_RE = re.compile(r"ref:([A-Za-z0-9_-]+)")
 
 _HEARTBEAT_INTERVAL_SEC = 60.0
+_MAX_FAILED_CHECKS = 3  # the SDK reconnects by itself first
 _MAX_CHAT_IMAGES = 4
 _MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_CHAT_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
@@ -302,13 +303,20 @@ class SlackListener:
                     await sm.connect()
                     log.info("Slack Socket Mode connected.")
                     backoff = 5.0
-                    while True:
-                        _stamp_heartbeat()
+                    down = 0
+                    while down < _MAX_FAILED_CHECKS:
+                        # The doctor reads the heartbeat, so it stands for a working connection.
+                        if await sm.is_connected():
+                            down = 0
+                            _stamp_heartbeat()
+                        else:
+                            down += 1
                         await asyncio.sleep(_HEARTBEAT_INTERVAL_SEC)
+                    raise ConnectionError(f"not connected for {down} checks")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
-                    log.warning(
+                    log.error(
                         f"Slack Socket Mode error: {e}; reconnecting in {backoff}s"
                     )
                     await asyncio.sleep(backoff)
@@ -387,6 +395,8 @@ async def _update_approval_message(web_client, payload: dict, result: dict) -> N
         if block.get("block_id") == f"brain_approval_{action_id}":
             if result["outcome"] == "approved":
                 status = "Approved — queued for execution"
+            elif result["outcome"] == "already_resolved" and result.get("status"):
+                status = f"Already {result['status']}"
             else:
                 status = result["outcome"].replace("_", " ").title()
             blocks.append({
@@ -445,6 +455,10 @@ async def _respond_to_approval_result(
         ),
         "not_found": "Approval was not applied: this action no longer exists. No action ran.",
         "invalid": "Approval was not applied: this approval control is invalid. No action ran.",
+        "refused": (
+            "Approval was not applied: the exact review of this action was not delivered. "
+            "It is still waiting. No action ran."
+        ),
     }
     text = messages.get(outcome)
     channel = (payload.get("channel") or {}).get("id")
@@ -456,6 +470,22 @@ async def _respond_to_approval_result(
     if message_ts:
         kwargs["thread_ts"] = message_ts
     await web_client.chat_postEphemeral(**kwargs)
+
+
+# What a person writes. Slack also sends "messages" for a new topic, a pin or a member who left.
+_PEOPLE_SUBTYPES = frozenset({None, "file_share", "thread_broadcast", "me_message"})
+_OWN_IDS: set[str] = set()
+
+
+async def _is_own_message(message: dict, web_client) -> bool:
+    """Whether this app posted ``message``: other apps post in the same channel."""
+    authors = {str(message.get(key) or "") for key in ("bot_id", "user")} - {""}
+    if not authors:
+        return False
+    if not _OWN_IDS:
+        me = await web_client.auth_test()
+        _OWN_IDS.update({str(me.get(key) or "") for key in ("bot_id", "user_id")} - {""})
+    return bool(authors & _OWN_IDS)
 
 
 async def _normalize_event(event: dict, etype: str, web_client) -> dict | None:
@@ -484,7 +514,7 @@ async def _normalize_event(event: dict, etype: str, web_client) -> dict | None:
         return None
 
     subtype = event.get("subtype")
-    if subtype in {"message_changed", "message_deleted", "bot_message", "channel_join"}:
+    if subtype not in _PEOPLE_SUBTYPES:
         return None
     if event.get("bot_id"):
         return None
@@ -503,7 +533,7 @@ async def _normalize_event(event: dict, etype: str, web_client) -> dict | None:
     parent_agent = None
     parent_area = None
     quoted_text = ""
-    quoted_from_bot = False
+    quoted_from_alfred = False
 
     if thread_ts and thread_ts != ts:
         try:
@@ -514,9 +544,7 @@ async def _normalize_event(event: dict, etype: str, web_client) -> dict | None:
             if msgs:
                 parent = msgs[0]
                 quoted_text = parent.get("text", "") or ""
-                quoted_from_bot = (
-                    bool(parent.get("bot_id")) or parent.get("subtype") == "bot_message"
-                )
+                quoted_from_alfred = await _is_own_message(parent, web_client)
                 meta = parent.get("metadata") or {}
                 if meta.get("event_type") == FINDING_EVENT_TYPE:
                     payload = meta.get("event_payload") or {}
@@ -545,7 +573,7 @@ async def _normalize_event(event: dict, etype: str, web_client) -> dict | None:
         "quoted_timestamp": str(thread_ts) if thread_ts else None,
         "target_timestamp": None,
         "quoted_text": quoted_text,
-        "quoted_from_bot": quoted_from_bot,
+        "quoted_from_alfred": quoted_from_alfred,
         "finding_id": finding_id,
         "parent_agent": parent_agent,
         "parent_area": parent_area,

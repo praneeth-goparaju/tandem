@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import lzstring
 import pytest
 
 from src.orchestrator.config import HOUSING_CORRIDOR
@@ -18,6 +20,11 @@ from src.brain.housing.models import SearchCriteria  # noqa: E402
 from src.brain.housing.scrapers import immowelt, kleinanzeigen  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures" / "housing"
+
+
+def _read_fixture(name: str) -> str:
+    path = FIXTURES / name
+    return path.read_text(encoding="utf-8")
 
 
 class _FakeResponse:
@@ -59,11 +66,6 @@ def _patch_multi(monkeypatch, **module_html) -> None:
             routes[host] = html
     from src.brain.housing.scrapers import _common
     monkeypatch.setattr(_common, "client", lambda: _FakeClient(routes))
-
-
-def _read_fixture(name: str) -> str:
-    path = FIXTURES / name
-    return path.read_text(encoding="utf-8")
 
 
 def test_kleinanzeigen_fixture_parses_listings(monkeypatch) -> None:
@@ -148,10 +150,102 @@ def test_immowelt_min_rooms_filter_works(monkeypatch) -> None:
             assert lst.rooms >= 4
 
 
-def test_immowelt_handles_layout_change_gracefully(monkeypatch) -> None:
-    _patch_client(monkeypatch, immowelt, "<html><body>nothing here</body></html>")
-    listings = asyncio.run(immowelt.search(SearchCriteria(area="musterstadt", max_price=550_000)))
-    assert listings == []
+def _immowelt_page(payload: object, *, key: str = "classified-serp-init-data") -> str:
+    blob = lzstring.LZString().compressToBase64(json.dumps(payload))
+    inner = json.dumps(json.dumps({"data": {key: blob}}))
+    return f'<html><script id="__UFRN_FETCHER__">window.x = JSON.parse({inner})</script></html>'
+
+
+_IMMOWELT_PAGES_IT_CANNOT_READ = {
+    "bot check": "<html><title>Sind Sie ein Mensch?</title><body>Bitte warten</body></html>",
+    "script renamed": _immowelt_page({}).replace("__UFRN_FETCHER__", "__OTHER__"),
+    "no JSON.parse": '<html><script id="__UFRN_FETCHER__">window.x = {}</script></html>',
+    "broken JSON": '<html><script id="__UFRN_FETCHER__">JSON.parse("{oops")</script></html>',
+    "other key": _immowelt_page({}, key="search-data"),
+    "no classifiedsData": _immowelt_page({"pageProps": {"results": []}}),
+    "classifiedsData is a list": _immowelt_page({"pageProps": {"classifiedsData": [1]}}),
+    "no entry can be read": _immowelt_page({"pageProps": {"classifiedsData": {"a": "text", "b": 3}}}),
+}
+
+
+@pytest.mark.parametrize("page", _IMMOWELT_PAGES_IT_CANNOT_READ.values(), ids=_IMMOWELT_PAGES_IT_CANNOT_READ)
+def test_immowelt_page_it_cannot_read_is_an_error(monkeypatch, page) -> None:
+    _patch_client(monkeypatch, immowelt, page)
+    with pytest.raises(RuntimeError, match="layout"):
+        asyncio.run(immowelt.search(SearchCriteria(area="musterstadt")))
+
+
+def test_immowelt_page_without_hits_is_an_empty_result(monkeypatch) -> None:
+    _patch_client(monkeypatch, immowelt, _immowelt_page({"pageProps": {"classifiedsData": {}}}))
+    assert asyncio.run(immowelt.search(SearchCriteria(area="musterstadt"))) == []
+
+
+_KLEINANZEIGEN_PAGES_IT_CANNOT_READ = {
+    "bot check": "<html><title>Just a moment</title><body>Bitte warten</body></html>",
+    "headings changed": _read_fixture("kleinanzeigen_2026.html").replace("<h3>", "<h4>").replace("</h3>", "</h4>"),
+}
+
+
+@pytest.mark.parametrize(
+    "page", _KLEINANZEIGEN_PAGES_IT_CANNOT_READ.values(), ids=_KLEINANZEIGEN_PAGES_IT_CANNOT_READ,
+)
+def test_kleinanzeigen_page_without_readable_cards_is_an_error(monkeypatch, page) -> None:
+    _patch_client(monkeypatch, kleinanzeigen, page)
+    with pytest.raises(RuntimeError, match="layout"):
+        asyncio.run(kleinanzeigen.search(SearchCriteria(area="musterstadt")))
+
+
+def test_kleinanzeigen_says_itself_when_there_are_no_hits(monkeypatch) -> None:
+    page = (
+        "<html><body><h1><span>Es wurden keine Ergebnisse f\u00fcr \u201eburg\u201c in Musterstadt gefunden, </span></h1>"
+        '<a href="/s-anzeige/other-ad/1-2-3">Empfohlen</a></body></html>'
+    )
+    _patch_client(monkeypatch, kleinanzeigen, page)
+    assert asyncio.run(kleinanzeigen.search(SearchCriteria(area="musterstadt"))) == []
+
+
+class _RecordingClient(_FakeClient):
+    def __init__(self, routes: dict[str, str]) -> None:
+        super().__init__(routes)
+        self.urls: list[str] = []
+
+    async def get(self, url: str, **kwargs):  # noqa: ANN001
+        self.urls.append(url)
+        return await super().get(url, **kwargs)
+
+
+@pytest.mark.parametrize(("property_type", "paths", "estate_types"), [
+    ("house", ["s-haus-kaufen/musterstadt/c208"], "House"),
+    ("apartment", ["s-wohnung-kaufen/musterstadt/c196"], "Apartment"),
+    ("any", ["s-haus-kaufen/musterstadt/c208", "s-wohnung-kaufen/musterstadt/c196"], "House,Apartment"),
+])
+def test_each_source_is_asked_for_the_kind_of_property_that_was_wanted(
+    monkeypatch, property_type, paths, estate_types,
+) -> None:
+    from src.brain.housing.scrapers import _common
+
+    client = _RecordingClient({
+        "kleinanzeigen": _read_fixture("kleinanzeigen_2026.html"), "immowelt": _read_fixture("immowelt.html"),
+    })
+    monkeypatch.setattr(_common, "client", lambda: client)
+    criteria = SearchCriteria(area="musterstadt", property_type=property_type)
+    found = asyncio.run(kleinanzeigen.search(criteria))
+    asyncio.run(immowelt.search(criteria))
+
+    asked = [url for url in client.urls if "kleinanzeigen" in url]
+    assert [url.split(".de/")[1].split("l1")[0] for url in asked] == paths
+    assert f"estateTypes={estate_types}&" in next(url for url in client.urls if "immowelt" in url)
+    assert len({listing.id for listing in found}) == len(found) == 2
+
+
+def test_immowelt_without_a_place_id_for_the_city_is_an_error_and_asks_nothing(monkeypatch) -> None:
+    from src.brain.housing.scrapers import _common
+
+    client = _RecordingClient({"immowelt": _read_fixture("immowelt.html")})
+    monkeypatch.setattr(_common, "client", lambda: client)
+    with pytest.raises(RuntimeError, match="beispieldorf"):
+        asyncio.run(immowelt.search(SearchCriteria(area="beispieldorf")))
+    assert client.urls == []
 
 
 def test_search_all_returns_combined_listings(monkeypatch) -> None:

@@ -161,7 +161,8 @@ returns the known id for a `source` and `ref` that already have a row, so a
 message collected twice is one item, and adding it again does not reopen a
 closed item. `dedupe_key` is unique: a hash of the source, the reference and the
 start of the summary. The collector expires `open` and `raised` rows first seen
-more than 14 days ago. The tools in `src/brain/mcp/tools/follow_ups.py` and the
+more than 14 days ago; a row with a reminder still to come stays, and gets 14
+days again after the reminder. The tools in `src/brain/mcp/tools/follow_ups.py` and the
 helpers in `src/db.py` read and write it: `upsert_follow_up` adds a row with
 status `open`, or, when the key exists, refreshes that row's `summary` and keeps
 its id, status and `first_seen`; `update_follow_up` sets the status and any
@@ -174,6 +175,8 @@ actions it proposed), `dismiss_count` and `night_of`. Migration 20
 (`smart-reminders`) adds `remind_at`, `reminded_at`, `thread_channel`,
 `thread_ts` and `reminder_context` for an item the owner asked to be reminded
 of, and migration 21 (`reminder-requester`) adds `reminder_requested_by`.
+Migration 22 (`garmin-weight-in-kilograms`) changes no table: it divides stored
+Garmin weights above 1000, which are grams, by 1000.
 
 ### `digest_messages`
 

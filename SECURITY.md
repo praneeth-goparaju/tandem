@@ -96,9 +96,15 @@ and the WAF rule is a switch you turn off if claude.ai's traffic stops arriving.
 
 ## Other hardening
 
-- Secrets are never committed; `gitleaks` and `detect-private-key` run in CI and
-  in the pre-commit hooks, and `tools/check_pii.py --tree` fails CI on a home
-  path or a personal e-mail address in the tracked tree.
+- Secrets are never committed; `gitleaks` and `detect-private-key` run in the
+  pre-commit hooks on what you are about to commit. CI runs `gitleaks` over every
+  commit, and first plants a token in a repository of its own to prove that the
+  scan finds one. `tools/check_pii.py --tree` fails CI on a home path or a
+  personal e-mail address in the tracked tree.
+- Before a push, `tools/check_author.py` refuses commits whose author or
+  committer address is not a GitHub no-reply address, because a public commit
+  shows it to everybody. Allow another address on purpose with
+  `git config --add publicauthor.email <address>`.
 - iCloud URLs, including server-supplied CardDAV addresses, are pinned to iCloud
   hosts, and CardDAV and CalDAV replies are parsed with `defusedxml`.
 - Dependencies are checked with `pip-audit`.

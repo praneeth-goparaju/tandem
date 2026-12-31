@@ -8,10 +8,19 @@ An IPv6 address counts as its whole /64 network, because one holder can use
 any address in it; an IPv4 address (also one written as IPv4-mapped IPv6)
 counts on its own.
 
+Addresses are cheap, so the one-time code has a limit of its own that no
+change of address gets around. After ``CODE_TRIES`` wrong codes entered with
+the right password for one person in ``CODE_WINDOW`` seconds, that person's
+code is not checked again until the oldest of those tries is ``CODE_WINDOW``
+seconds old (``code_wait``). Only a try with the right password counts, so a
+stranger who does not know the password cannot lock anyone out.
+
 Three alerts, each passed to ``alert`` as one plain message:
 
 - an address (or /64) reaches 10 failures in the hour: once, and again only
-  after its count has dropped below 10 and climbed back;
+  after its count has dropped below 10 and climbed back, and for all addresses
+  together at most ``ADDRESS_ALERTS`` times an hour, so many addresses cannot
+  fill the reminder list;
 - the password was right but the code was wrong: at most once an hour;
 - all addresses together reach 50 failures in the hour: at most once an hour.
 
@@ -40,6 +49,9 @@ _logger = logging.getLogger(__name__)
 MAX_DELAY = 60.0
 ALERT_AT = 10
 ALL_ALERT_AT = 50
+ADDRESS_ALERTS = 3
+CODE_TRIES = 5
+CODE_WINDOW = 900.0
 
 
 def _delay(failures: int) -> float:
@@ -76,6 +88,8 @@ class Throttle:
         self._failures: OrderedDict[str, deque[float]] = OrderedDict()
         self._alerted: set[str] = set()
         self._all: deque[float] = deque()
+        self._address_alerts: deque[float] = deque()
+        self._wrong_codes: dict[str, deque[float]] = {}
         self._code_alert_at: float | None = None
         self._all_alert_at: float | None = None
 
@@ -119,11 +133,31 @@ class Throttle:
                 return 0.0
             return max(0.0, self._failures[key][-1] + _delay(count) - now)
 
-    def record_failure(self, addr: str, *, only_code_wrong: bool = False) -> tuple[int, list[str]]:
+    def _recent_wrong_codes(self, person: str, now: float) -> deque[float]:
+        tries = self._wrong_codes.setdefault(person, deque())
+        while tries and tries[0] <= now - CODE_WINDOW:
+            tries.popleft()
+        if not tries:
+            del self._wrong_codes[person]
+        return tries
+
+    def code_wait(self, person: str) -> float:
+        """Seconds until ``person``'s one-time code is checked again; 0 when it is checked now."""
+        with self._lock:
+            now = self._clock()
+            tries = self._recent_wrong_codes(person, now)
+            if len(tries) < CODE_TRIES:
+                return 0.0
+            return max(0.0, tries[-CODE_TRIES] + CODE_WINDOW - now)
+
+    def record_failure(
+        self, addr: str, *, only_code_wrong: bool = False, person: str | None = None
+    ) -> tuple[int, list[str]]:
         """Record a failed sign-in from ``addr`` without sending any alert.
 
         ``only_code_wrong`` says the password was right and the code was not a
-        valid one. Returns the failures of ``addr`` in the window and the alert
+        valid one; with ``person`` it also counts towards that person's code
+        limit. Returns the failures of ``addr`` in the window and the alert
         messages this failure made due, for ``send``.
         """
         key = _key(addr)
@@ -137,9 +171,15 @@ class Throttle:
             self._failures.move_to_end(key)
             self._all.append(now)
             count = len(failures)
+            if only_code_wrong and person is not None:
+                self._wrong_codes.setdefault(person, deque()).append(now)
             if count >= ALERT_AT and key not in self._alerted:
                 self._alerted.add(key)
-                alerts.append(f"Repeated failed sign-ins to the vault connector from {key}")
+                while self._address_alerts and self._address_alerts[0] <= now - self._window:
+                    self._address_alerts.popleft()
+                if len(self._address_alerts) < ADDRESS_ALERTS:
+                    self._address_alerts.append(now)
+                    alerts.append(f"Repeated failed sign-ins to the vault connector from {key}")
             if only_code_wrong and self._quiet_since(self._code_alert_at, now):
                 self._code_alert_at = now
                 alerts.append(
@@ -160,15 +200,20 @@ class Throttle:
             except Exception:
                 _logger.exception("a sign-in alert was not sent: %s", message)
 
-    def failure(self, addr: str, *, only_code_wrong: bool = False) -> int:
+    def failure(
+        self, addr: str, *, only_code_wrong: bool = False, person: str | None = None
+    ) -> int:
         """Record a failed sign-in from ``addr``, send the alerts it makes due, return its failures."""
-        count, alerts = self.record_failure(addr, only_code_wrong=only_code_wrong)
+        count, alerts = self.record_failure(addr, only_code_wrong=only_code_wrong, person=person)
         self.send(alerts)
         return count
 
-    def success(self, addr: str) -> None:
-        """Forget the failures of ``addr`` (its /64 for IPv6) after it signed in."""
+    def success(self, addr: str, person: str | None = None) -> None:
+        """Forget the failures of ``addr`` (its /64 for IPv6), and ``person``'s wrong codes,
+        after a sign-in."""
         key = _key(addr)
         with self._lock:
             self._failures.pop(key, None)
             self._alerted.discard(key)
+            if person is not None:
+                self._wrong_codes.pop(person, None)

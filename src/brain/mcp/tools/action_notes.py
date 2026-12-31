@@ -13,7 +13,7 @@ from src.brain.actions import task_links
 from src.brain.atomic_io import (
     StaleWriteError,
     atomic_write_text_if_sha256,
-    read_regular_bytes,
+    read_regular_text_exact,
 )
 from src.brain.mcp._common import _err, _ok
 from src.brain.mcp.caller_context import require_current_caller
@@ -205,10 +205,6 @@ def _resolve_action_note(action_id: str) -> Path:
     return resolved
 
 
-def _read_text_exact(path: Path) -> str:
-    return read_regular_bytes(path).decode("utf-8")
-
-
 def _replace_atomic_if_unchanged(target: Path, original: str, updated: str) -> bool:
     if updated == original:
         return False
@@ -309,7 +305,7 @@ async def action_note_complete(args):
         if date.fromisoformat(completed_date) > date.fromisoformat(updated_date):
             raise ValueError("completed_date cannot be in the future")
         target = _resolve_action_note(action_id)
-        original = _read_text_exact(target)
+        original = read_regular_text_exact(target)
         updated = _updated_note(
             original,
             action_id=action_id,

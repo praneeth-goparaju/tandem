@@ -111,6 +111,10 @@ ISOLATION_ENV = {
     "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
 }
 
+# Glob and Grep search hidden files unless a read rule denies them, as `confinement_denial`
+# does for Read. The paths are relative to the session's working directory, the vault.
+HIDDEN_FILE_RULES = ("Read(**/.*)", "Read(**/.*/**)")
+
 VERIFY_MARKER = ".brain-verify-copy"
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -242,7 +246,7 @@ def build_options(
         cwd=str(cwd),
         tools=list(builtins),
         allowed_tools=allowed,
-        disallowed_tools=denied,
+        disallowed_tools=[*denied, *HIDDEN_FILE_RULES],
         permission_mode="dontAsk",
         setting_sources=[],
         strict_mcp_config=True,
@@ -380,8 +384,9 @@ def _edit_target(vault_root: Path, tool_input: Mapping[str, Any]) -> tuple[Path,
     given = str(tool_input.get("file_path") or "")
     root = Path(os.path.abspath(vault_root))
     target = _tool_target(given, root) or Path(os.path.abspath(root / given))
-    if target.is_relative_to(root):
-        return target, target.relative_to(root).as_posix()
+    for base in (root, root.resolve()):
+        if target.is_relative_to(base):
+            return target, target.relative_to(base).as_posix()
     return target, given
 
 
@@ -531,7 +536,9 @@ class ClaudeRunner:
         images = list((context.get("msg") or {}).get("images") or [])
         barrier = WebRiskBarrier(caller_context)
         state = OutsideContentState(
-            caller_context, unattended=not is_reply, seen=caller_context["outside_content"],
+            caller_context,
+            unattended=not is_reply or (context.get("msg") or {}).get("unattended") is True,
+            seen=caller_context["outside_content"],
         )
         approvals = ApprovalTracker()
         replies = ReplyDeliveryTracker()
@@ -597,7 +604,11 @@ class ClaudeRunner:
         if outcome["rate_limited"]:
             if USAGE_LIMIT.block(outcome["resets_at"], time.time()):
                 await self._notify(USAGE_LIMIT.notice())
-            outcome["error"] = USAGE_LIMIT.error()
+            # With extra usage on, Claude can still finish this answer; later runs wait, so
+            # that agents do not go on spending money.
+            finished = outcome["result"]
+            if finished is None or finished.is_error:
+                outcome["error"] = USAGE_LIMIT.error()
 
         return self._finish(
             outcome, agent_name, model, is_reply, replies.delivered,

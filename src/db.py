@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from threading import local
+from typing import Any
 
 from src.brain.sqlite_security import secure_sqlite_files, secure_sqlite_path
 from src.orchestrator.config import MEMORY_DB_PATH
@@ -15,6 +17,7 @@ from src.orchestrator.config import MEMORY_DB_PATH
 _local = local()
 
 ACTION_RECEIPT_RETENTION_DAYS = 7
+_BUSY_SECONDS = 30
 
 
 def utcnow() -> str:
@@ -30,6 +33,37 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(text.lower().strip().encode()).hexdigest()[:16]
 
 
+class _Connection(sqlite3.Connection):
+    """Rolls back when the statement that opened a transaction fails.
+
+    Python opens the transaction before it runs the statement and leaves it open after an
+    error. A caller that swallows the error would then read old rows and block its own
+    later writes until the process restarts.
+    """
+
+    def execute(self, *args: Any) -> sqlite3.Cursor:
+        was_open = self.in_transaction
+        try:
+            return super().execute(*args)
+        except sqlite3.Error:
+            if self.in_transaction and not was_open:
+                self.rollback()
+            raise
+
+
+def _use_write_ahead_log(conn: sqlite3.Connection) -> None:
+    """Switch the journal mode; SQLite does not wait for another process doing the same."""
+    deadline = time.monotonic() + _BUSY_SECONDS
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
 def get_db() -> sqlite3.Connection:
     """Get a thread-local database connection. Creates tables on first call per thread."""
     conn = getattr(_local, "conn", None)
@@ -41,11 +75,11 @@ def get_db() -> sqlite3.Connection:
             _local.conn = None
 
     db_path = secure_sqlite_path(MEMORY_DB_PATH)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn = sqlite3.connect(str(db_path), check_same_thread=False, factory=_Connection)
     try:
         os.chmod(db_path, 0o600, follow_symlinks=False)
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA busy_timeout={_BUSY_SECONDS * 1000}")
+        _use_write_ahead_log(conn)
         _init_schema(conn)
         secure_sqlite_files(db_path)
     except BaseException:
@@ -649,6 +683,14 @@ def _migration_reminder_requester(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE follow_ups ADD COLUMN reminder_requested_by TEXT")
 
 
+def _migration_garmin_weight_in_kilograms(conn: sqlite3.Connection) -> None:
+    """Garmin sends grams, and earlier versions stored them unchanged. Nobody weighs 1000 kg."""
+    for column in ("weight_kg", "muscle_mass_kg"):
+        conn.execute(
+            f"UPDATE garmin_days SET {column}={column}/1000.0 WHERE {column}>1000"  # noqa: S608
+        )
+
+
 MIGRATIONS: tuple[tuple[int, str, MigrationFn], ...] = (
     (1, "notifications-routing", _migration_notifications_routing),
     (2, "action-retries", _migration_action_retries),
@@ -671,6 +713,7 @@ MIGRATIONS: tuple[tuple[int, str, MigrationFn], ...] = (
     (19, "morning-cards", _migration_morning_cards),
     (20, "smart-reminders", _migration_smart_reminders),
     (21, "reminder-requester", _migration_reminder_requester),
+    (22, "garmin-weight-in-kilograms", _migration_garmin_weight_in_kilograms),
 )
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -1058,9 +1101,9 @@ def list_follow_ups(*, status: str | None = None, since: str | None = None) -> l
     """Follow-ups, oldest first; `since` keeps those raised at or after it."""
     cursor = get_db().execute(
         "SELECT * FROM follow_ups "
-        "WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR last_raised>=?2) "
+        "WHERE (? IS NULL OR status=?) AND (? IS NULL OR last_raised>=?) "
         "ORDER BY first_seen, id",
-        (status, since),
+        (status, status, since, since),
     )
     return _rows_as_dicts(cursor)
 
@@ -1108,14 +1151,18 @@ def raise_follow_up(
 def set_follow_up_work(
     follow_up_id: str, *, outcome: str | None, action_ids: list[str] | None, night_of: str,
 ) -> bool:
-    """Record what a night shift did with an item; False when the id is unknown."""
+    """Record what a night shift did with an item; False when the id is unknown.
+
+    Its proposals join the ones already there, such as a reminder the owner asked for.
+    """
     conn = get_db()
     cursor = conn.execute(
-        "UPDATE follow_ups SET outcome=COALESCE(?, outcome), "
-        "action_ids=COALESCE(?, action_ids), night_of=? WHERE id=?",
-        (outcome, json.dumps(action_ids) if action_ids is not None else None, night_of, follow_up_id),
+        "UPDATE follow_ups SET outcome=COALESCE(?, outcome), night_of=? WHERE id=?",
+        (outcome, night_of, follow_up_id),
     )
     conn.commit()
+    for action_id in action_ids or ():
+        add_follow_up_action(follow_up_id, action_id)
     return cursor.rowcount > 0
 
 
@@ -1160,13 +1207,24 @@ def claim_reminder(follow_up_id: str, now: str) -> bool:
 def add_follow_up_action(follow_up_id: str, action_id: str) -> None:
     """Add one proposal id to an item's `action_ids`, keeping the ones already there."""
     conn = get_db()
-    row = conn.execute("SELECT action_ids FROM follow_ups WHERE id=?", (follow_up_id,)).fetchone()
-    if row is None:
-        return
-    ids = json.loads(row[0]) if row[0] else []
-    if action_id not in ids:
-        ids.append(action_id)
-    conn.execute("UPDATE follow_ups SET action_ids=? WHERE id=?", (json.dumps(ids), follow_up_id))
+    conn.execute(
+        "UPDATE follow_ups SET action_ids=json_insert(COALESCE(action_ids, '[]'), '$[#]', ?) "
+        "WHERE id=? AND NOT EXISTS "
+        "(SELECT 1 FROM json_each(COALESCE(follow_ups.action_ids, '[]')) WHERE value=?)",
+        (action_id, follow_up_id, action_id),
+    )
+    conn.commit()
+
+
+def drop_follow_up_actions(follow_up_id: str, action_ids: list[str]) -> None:
+    """Take proposal ids off an item's `action_ids`, for example of a reminder that was replaced."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE follow_ups SET action_ids=(SELECT json_group_array(value) FROM "
+        "json_each(COALESCE(follow_ups.action_ids, '[]')) "
+        "WHERE value NOT IN (SELECT value FROM json_each(?))) WHERE id=?",
+        (json.dumps(action_ids), follow_up_id),
+    )
     conn.commit()
 
 
@@ -1276,13 +1334,18 @@ def set_card_status(card_id: int, status: str) -> bool:
 
 
 def expire_follow_ups(older_than_days: int, *, now: datetime | None = None) -> int:
-    """Expire open and raised follow-ups first seen before the cutoff; return how many."""
+    """Expire open and raised follow-ups first seen before the cutoff; return how many.
+
+    One with a reminder still to come stays, and after the reminder it gets the same
+    number of days again.
+    """
     cutoff = _stamp(_utc_moment(now) - timedelta(days=older_than_days))
     conn = get_db()
     cursor = conn.execute(
         "UPDATE follow_ups SET status='expired' "
-        "WHERE status IN ('open', 'raised') AND first_seen<?",
-        (cutoff,),
+        "WHERE status IN ('open', 'raised') AND first_seen<? "
+        "AND (remind_at IS NULL OR reminded_at<?)",
+        (cutoff, cutoff),
     )
     conn.commit()
     return cursor.rowcount

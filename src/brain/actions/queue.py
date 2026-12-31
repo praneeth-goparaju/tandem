@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from src.brain.actions.approval_review import build_approval_review
-from src.brain.actions.types import HUMAN_APPROVAL_CHANNELS, Action
+from src.brain.actions.types import HUMAN_APPROVAL_CHANNELS, Action, ActionType
 from src.db import get_db, utcnow
 
 log = logging.getLogger(__name__)
@@ -22,6 +22,12 @@ _COLS = (
 _COLS_SQL = ", ".join(_COLS)
 
 _ACTIVE_STATUSES = ("pending", "approved", "executing")
+# These set a value or a mark. Doing one again is no duplicate: an event can move back to
+# a time it had before, and a repeating reminder is completed again under the same id.
+_REPEATABLE_TYPES = frozenset({
+    ActionType.UPDATE_CALENDAR_EVENT.value,
+    ActionType.COMPLETE_REMINDER.value,
+})
 
 
 class DuplicateActionError(RuntimeError):
@@ -44,6 +50,14 @@ def insert(action: Action) -> None:
         "DELETE FROM action_idempotency_receipts "
         "WHERE valid_until IS NOT NULL AND valid_until <= ?",
         (utcnow(),),
+    )
+    # A failed action changed nothing, so it does not stand in the way of a second try.
+    done = ("executed", "partial", "ambiguous") if row["type"] in _REPEATABLE_TYPES else ()
+    over = ("failed", *done)
+    conn.execute(
+        "DELETE FROM action_idempotency_receipts "  # noqa: S608
+        f"WHERE dedupe_key=? AND status IN ({','.join('?' * len(over))})",
+        (row["dedupe_key"], *over),
     )
     placeholders = ",".join(["?"] * len(row))
     try:
@@ -118,6 +132,7 @@ def list_by_status(
     origin_area: str | None = None,
     origin_areas: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
+    """Actions with this status: the oldest first while they wait, the newest first once decided."""
     conn = get_db()
     where = ["status=?"]
     values: list[Any] = [status]
@@ -131,9 +146,10 @@ def list_by_status(
         where.append("origin_agent=?")
         values.append(origin_agent)
     values.append(limit)
+    order = "ASC" if status in _ACTIVE_STATUSES else "DESC"
     rows = conn.execute(
         f"SELECT {_COLS_SQL} FROM pending_actions WHERE {' AND '.join(where)} "  # noqa: S608
-        "ORDER BY created_at ASC LIMIT ?",
+        f"ORDER BY created_at {order}, rowid {order} LIMIT ?",
         tuple(values),
     ).fetchall()
     return [_row_to_dict(r) for r in rows]

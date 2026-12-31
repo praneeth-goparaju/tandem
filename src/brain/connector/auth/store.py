@@ -1,15 +1,19 @@
 """Keep the vault connector's sign-in state in one SQLite file.
 
 The file is ``auth.db`` in the connector's data folder, created with mode
-``0600`` whatever the umask is. It has six tables:
+``0600`` whatever the umask is. It has seven tables:
 
 - ``clients``: each client that registered, as its full registration JSON. At
   most ``MAX_IDLE_CLIENTS`` registrations without a pending sign-in, code or
   token are kept; beyond that the oldest idle ones are deleted, so strangers
   cannot grow the file, and a client with a live sign-in is never dropped;
-- ``pending``: sign-ins waiting for a person's password and code;
+- ``pending``: sign-ins waiting for a person's password and code. Each client
+  keeps its newest ``MAX_PENDING_PER_CLIENT`` and all clients together the
+  newest ``MAX_PENDING``;
 - ``codes``: authorization codes waiting to be exchanged for tokens;
 - ``tokens``: access and refresh tokens;
+- ``used_refresh``: the hash of each refresh token that was swapped for a new
+  one, with its sign-in, until the time it would have expired;
 - ``settings``: each person's password hash, one-time code secret and last
   one-time code step used, under ``<name>:<person key>``;
 - ``mail_reads``: when each sign-in, and each library session, last read mail,
@@ -31,6 +35,14 @@ expired rows are deleted whenever a row is added. Each call opens its own
 connection and runs in one transaction, and every change that must happen
 once (using a code, rotating a refresh token) is a single conditional
 statement, so two requests racing for the same row cannot both win.
+
+A refresh token is used once. When one that was already swapped is presented
+again, somebody holds a copy of it, so ``cancel_if_reused`` deletes every token
+of its sign-in and the person signs in again. A second use within
+``REUSE_GRACE`` of the swap is only refused, because a client whose answer got
+lost sends the same request again. The ``used_refresh`` table came with schema
+version 3; it is created empty when an older file is opened, and no existing
+row changes, so nobody is signed out by the upgrade.
 """
 
 from __future__ import annotations
@@ -48,6 +60,8 @@ from pathlib import Path
 from typing import Literal, cast
 
 MAX_IDLE_CLIENTS = 100
+MAX_PENDING_PER_CLIENT = 5
+MAX_PENDING = 200
 HASH_SETTING = "password_hash"
 TOTP_SETTING = "totp_secret"
 MAIL_HOLD = timedelta(minutes=30)
@@ -55,8 +69,9 @@ PENDING_TTL = timedelta(minutes=10)
 CODE_TTL = timedelta(minutes=10)
 ACCESS_TTL = timedelta(hours=1)
 REFRESH_TTL = timedelta(days=30)
+REUSE_GRACE = timedelta(seconds=10)
 _FILE_MODE = 0o600
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _PERSON_TABLES = ("pending", "codes", "tokens")
 _DEFAULT_PERSON = "owner"
 _SCHEMA = (
@@ -92,6 +107,14 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS tokens_sign_in_id ON tokens (sign_in_id)",
+    """
+    CREATE TABLE IF NOT EXISTS used_refresh (
+        token_hash TEXT PRIMARY KEY,
+        sign_in_id TEXT NOT NULL,
+        used_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    )
+    """,
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS mail_reads (key TEXT PRIMARY KEY, read_at INTEGER NOT NULL)",
 )
@@ -176,6 +199,14 @@ class AuthStore:
         conn.execute("DELETE FROM pending WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM codes WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM tokens WHERE expires_at <= ?", (now,))
+        conn.execute("DELETE FROM used_refresh WHERE expires_at <= ?", (now,))
+        self._drop_used_without_tokens(conn)
+
+    def _drop_used_without_tokens(self, conn: sqlite3.Connection) -> None:
+        """Forget the used refresh tokens of sign-ins that have no token left."""
+        conn.execute(
+            "DELETE FROM used_refresh WHERE sign_in_id NOT IN (SELECT sign_in_id FROM tokens)"
+        )
 
     def adopt(self, root_person: str) -> None:
         """Give sign-in state that belongs to nobody to ``root_person``.
@@ -286,7 +317,10 @@ class AuthStore:
         return None if row is None else str(row[0])
 
     def add_pending(self, client_id: str, params: str, person: str) -> str:
-        """Keep a sign-in waiting for ``person`` for 10 minutes; return its random id."""
+        """Keep a sign-in waiting for ``person`` for 10 minutes; return its random id.
+
+        Anyone can start one, so the oldest beyond the two limits are dropped.
+        """
         pending_id = secrets.token_urlsafe(32)
         now = self._seconds()
         with self._transaction() as conn:
@@ -295,6 +329,16 @@ class AuthStore:
                 "INSERT INTO pending (pending_id, client_id, params, expires_at, person)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (pending_id, client_id, params, now + int(PENDING_TTL.total_seconds()), person),
+            )
+            conn.execute(
+                "DELETE FROM pending WHERE rowid IN (SELECT rowid FROM pending"
+                " WHERE client_id = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+                (client_id, MAX_PENDING_PER_CLIENT),
+            )
+            conn.execute(
+                "DELETE FROM pending WHERE rowid IN ("
+                " SELECT rowid FROM pending ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+                (MAX_PENDING,),
             )
         return pending_id
 
@@ -429,23 +473,30 @@ class AuthStore:
     ) -> bool:
         """Swap ``refresh`` for a new access and refresh token, in one transaction.
 
-        The old refresh token and every other token of its sign-in go. The new
-        refresh token keeps the old one's scopes, resource and person; the new access
-        token gets ``access_scopes``. Returns False and changes nothing when
-        ``refresh`` is unknown, expired or belongs to another client.
+        The old refresh token and every other token of its sign-in go, and the
+        old refresh token's hash is kept in ``used_refresh`` until it would have
+        expired. The new refresh token keeps the old one's scopes, resource and
+        person; the new access token gets ``access_scopes``. Returns False and
+        changes nothing when ``refresh`` is unknown, expired or belongs to
+        another client.
         """
         now = self._seconds()
         with self._transaction() as conn:
             taken = conn.execute(
                 "DELETE FROM tokens WHERE token_hash = ? AND kind = 'refresh' AND client_id = ?"
-                " AND expires_at > ? RETURNING sign_in_id, scopes, resource, person",
+                " AND expires_at > ?"
+                " RETURNING sign_in_id, scopes, resource, person, expires_at",
                 (_hash(refresh), client_id, now),
             ).fetchall()
             if not taken:
                 return False
-            sign_in_id, scopes, resource, person = taken[0]
+            sign_in_id, scopes, resource, person, expires_at = taken[0]
             conn.execute("DELETE FROM tokens WHERE sign_in_id = ?", (sign_in_id,))
-            self._purge(conn, now)
+            conn.execute(
+                "INSERT OR REPLACE INTO used_refresh (token_hash, sign_in_id, used_at, expires_at)"
+                " VALUES (?, ?, ?, ?)",
+                (_hash(refresh), sign_in_id, now, expires_at),
+            )
             self._add_token(
                 conn,
                 "access",
@@ -468,7 +519,29 @@ class AuthStore:
                 now,
                 person,
             )
+            self._purge(conn, now)
         return True
+
+    def cancel_if_reused(self, refresh: str) -> bool:
+        """Cancel the sign-in of ``refresh`` when it is a refresh token that was already swapped.
+
+        Returns True when every access and refresh token of that sign-in was
+        deleted. Returns False and changes nothing when ``refresh`` was never
+        swapped, when its sign-in is gone already, or when the swap was less
+        than ``REUSE_GRACE`` ago.
+        """
+        now = self._seconds()
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT sign_in_id, used_at FROM used_refresh"
+                " WHERE token_hash = ? AND expires_at > ?",
+                (_hash(refresh), now),
+            ).fetchone()
+            if row is None or now - int(row[1]) < int(REUSE_GRACE.total_seconds()):
+                return False
+            gone = conn.execute("DELETE FROM tokens WHERE sign_in_id = ?", (row[0],)).rowcount
+            conn.execute("DELETE FROM used_refresh WHERE sign_in_id = ?", (row[0],))
+        return gone > 0
 
     def revoke(self, token: str) -> None:
         """Delete ``token`` and every other token of its sign-in; an unknown token changes nothing."""
@@ -478,6 +551,7 @@ class AuthStore:
                 " (SELECT sign_in_id FROM tokens WHERE token_hash = ?)",
                 (_hash(token),),
             )
+            self._drop_used_without_tokens(conn)
 
     def revoke_all(self, person: str | None = None) -> int:
         """Delete every token, code and pending sign-in of ``person``, or of everyone when None.
@@ -490,4 +564,5 @@ class AuthStore:
             tokens = conn.execute(f"DELETE FROM tokens{where}", args).rowcount  # noqa: S608 - fixed text only
             codes = conn.execute(f"DELETE FROM codes{where}", args).rowcount  # noqa: S608 - fixed text only
             conn.execute(f"DELETE FROM pending{where}", args)  # noqa: S608 - fixed text only
+            self._drop_used_without_tokens(conn)
         return tokens + codes

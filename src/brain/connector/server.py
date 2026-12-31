@@ -392,6 +392,8 @@ def build_app(config: ConnectorConfig, *, icloud: ICloudCall = icloud_bridge) ->
         zone=ZoneInfo(config.timezone),
         layout=config.layout,
         person_names={person.key: person.name for person in config.people},
+        layouts={person.key: person.layout for person in config.people},
+        protected=config.protected_paths,
     )
     base = config.public_url.rstrip("/")
     security = _transport_security(config)

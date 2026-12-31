@@ -32,7 +32,8 @@ def reminder_message(item: dict) -> dict:
     """The message `on_reply` gets for one due reminder, sent as the person who asked for it.
 
     The text is fixed; the stored summary and context travel only as quoted text, which
-    the chat treats as outside content.
+    the chat treats as outside content. Nobody may be there when it runs, so it counts as
+    an unattended run and changes no file.
     """
     context = (item.get("reminder_context") or "").strip()
     quoted = f"Reminder {item['id']}: {item['summary']}" + (f"\nWhat was said: {context}" if context else "")
@@ -41,16 +42,23 @@ def reminder_message(item: dict) -> dict:
         "group_id": item["thread_channel"],
         "channel_type": "channel", "timestamp": f"reminder:{item['id']}:{item['remind_at']}",
         "quoted_timestamp": item["thread_ts"], "reply_thread_ts": item["thread_ts"],
-        "quoted_text": quoted, "quoted_from_bot": True,
+        "quoted_text": quoted, "quoted_from_alfred": True,
         "finding_id": None, "images": [], "image_count": 0,
+        "unattended": True, "outside_content": True,
     }
 
 
 async def give_due_reminders(*, now: datetime | None = None) -> int:
-    """Hand every due reminder to Alfred once; return how many were given."""
+    """Hand every due reminder to Alfred once; return how many were given.
+
+    While agents are paused nobody could answer, so a due reminder keeps waiting.
+    """
     from src.db import claim_reminder, due_reminders
     from src.orchestrator import reply_routing
+    from src.orchestrator.config import agents_paused
 
+    if agents_paused():
+        return 0
     stamp = (now or datetime.now(UTC)).astimezone(UTC).strftime(_STAMP)
     given = 0
     for item in await asyncio.to_thread(due_reminders, stamp):

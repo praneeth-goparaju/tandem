@@ -11,7 +11,7 @@ from src.brain.atomic_io import (
     StaleWriteError,
     atomic_write_text_if_sha256,
     confined_path,
-    read_regular_text,
+    read_regular_text_exact,
 )
 
 MAX_LINE_CHARS = 2000
@@ -76,7 +76,8 @@ def insert_after_anchor(existing: str, anchor: object, text: object) -> LineInse
     if index + 1 < len(lines) and lines[index + 1].rstrip() == new_line.rstrip():
         return LineInsertion(existing, index + 1, section, True)
 
-    lines.insert(index + 1, new_line)
+    ending = "\r" if lines[index].endswith("\r") else ""
+    lines.insert(index + 1, new_line + ending)
     return LineInsertion("\n".join(lines), index + 1, section, False)
 
 
@@ -90,7 +91,7 @@ async def execute(payload: dict[str, Any]) -> dict[str, Any]:
         return permanent_failure(f"unsafe vault note path: {exc}")
 
     try:
-        existing = read_regular_text(target)
+        existing = read_regular_text_exact(target)
     except FileNotFoundError:
         return permanent_failure(f"{rel} does not exist")
     except (OSError, ValueError) as exc:

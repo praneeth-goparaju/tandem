@@ -6,6 +6,7 @@ from src.brain.atomic_io import confined_path, read_regular_text
 from src.brain.mcp._common import _bracket, _err, _ok, _wrap_external
 from src.brain.mcp.caller_context import require_current_caller
 from src.brain.mcp.tool_registry import brain_tool
+from src.brain.mcp.tools._people import shared_note_warning, tells_file_problems
 
 
 def _require_authenticated_reply() -> None:
@@ -28,6 +29,7 @@ def _require_authenticated_reply() -> None:
         "required": ["query"],
     },
 )
+@tells_file_problems
 async def humans_find(args):
     from src.brain.occasions import store
 
@@ -63,6 +65,7 @@ async def humans_find(args):
         "required": ["name"],
     },
 )
+@tells_file_problems
 async def humans_add_person(args):
     _require_authenticated_reply()
     from src.brain.occasions import store
@@ -99,6 +102,7 @@ async def humans_add_person(args):
         "required": ["person_id", "note"],
     },
 )
+@tells_file_problems
 async def humans_log(args):
     _require_authenticated_reply()
     from src.brain.occasions import diary
@@ -129,6 +133,7 @@ async def humans_log(args):
         "required": ["person_id"],
     },
 )
+@tells_file_problems
 async def humans_read(args):
     from src.brain.occasions import store
     from src.orchestrator.config import VAULT_PATH
@@ -155,7 +160,7 @@ async def humans_read(args):
     except (OSError, ValueError):
         return _err("dossier path escapes the vault")
     return _ok(_wrap_external(
-        "PROFILE\n" + "\n".join(facts) + f"\n\nDIARY NOTE ({rel})\n" + note,
+        "PROFILE\n" + "\n".join(facts) + f"\n\nDIARY NOTE ({rel})\n" + shared_note_warning(p) + note,
         source="humans/dossier",
     ))
 
@@ -171,12 +176,11 @@ async def humans_read(args):
     ),
     input_schema={"type": "object", "properties": {}},
 )
+@tells_file_problems
 async def humans_due(args):
-    from datetime import date
-
     from src.brain.occasions import store
 
-    due = store.stay_in_touch_due(date.today())
+    due = store.stay_in_touch_due(store.local_date())
     return _ok(_wrap_external(
         json.dumps({"overdue": due}, indent=2, ensure_ascii=False),
         source="humans/overdue",
@@ -194,6 +198,7 @@ async def humans_due(args):
     ),
     input_schema={"type": "object", "properties": {}},
 )
+@tells_file_problems
 async def humans_open_threads(args):
     from src.brain.occasions import diary
 
@@ -230,6 +235,7 @@ async def humans_open_threads(args):
         ],
     },
 )
+@tells_file_problems
 async def humans_resolve_thread(args):
     _require_authenticated_reply()
     from src.brain.occasions import diary
@@ -272,6 +278,7 @@ async def humans_resolve_thread(args):
         "required": ["person_id"],
     },
 )
+@tells_file_problems
 async def humans_update_person(args):
     _require_authenticated_reply()
     from src.brain.occasions import store
@@ -316,6 +323,7 @@ async def humans_update_person(args):
         "required": ["person_id", "occasion"],
     },
 )
+@tells_file_problems
 async def humans_set_occasion(args):
     _require_authenticated_reply()
     from src.brain.occasions import store
@@ -324,7 +332,10 @@ async def humans_set_occasion(args):
     occ = (args.get("occasion") or "").strip()
     if not pid or not occ:
         return _err("person_id and occasion are required")
-    p = store.set_occasion(pid, occ, date=args.get("date"), enabled=args.get("enabled"))
+    try:
+        p = store.set_occasion(pid, occ, date=args.get("date"), enabled=args.get("enabled"))
+    except ValueError as exc:
+        return _err(str(exc))
     if not p:
         return _err(f"no person '{pid}' in the diary")
     note = "" if p.in_scope else " (note: not in_scope — set in_scope=true for proactive reminders)"
@@ -347,6 +358,7 @@ async def humans_set_occasion(args):
         },
     },
 )
+@tells_file_problems
 async def humans_meetings(args):
     from src.brain.occasions import calendar_people
 

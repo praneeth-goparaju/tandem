@@ -1,13 +1,15 @@
-"""Kleinanzeigen (ex eBay-Kleinanzeigen) — houses for sale.
+"""Kleinanzeigen (ex eBay-Kleinanzeigen) — houses and apartments for sale.
 
-URL pattern used:
+URL patterns used:
   https://www.kleinanzeigen.de/s-haus-kaufen/{city-slug}/c208
+  https://www.kleinanzeigen.de/s-wohnung-kaufen/{city-slug}/c196
 
 Each search page embeds ad cards as <article data-adid="...">. Until October
 2026 they also had the class `aditem` and named sub-elements; the newer cards
 use utility classes, so they are read by structure: the heading link, the
-"<postcode> <city>" span, the "m² · Zi." line and the "€" line. A page with ad
-links but no card either layout explains is an error, never "no listings".
+"<postcode> <city>" span, the "m² · Zi." line and the "€" line. A page without
+a card that either layout explains is an error, never "no listings", unless
+the page itself says that there are no hits.
 """
 
 from __future__ import annotations
@@ -26,8 +28,11 @@ from . import _common
 log = logging.getLogger(__name__)
 
 BASE = "https://www.kleinanzeigen.de"
-# category 208 = "Häuser zum Kauf"
-CATEGORY_PATH = "s-haus-kaufen"
+# category 208 = "Häuser zum Kauf", category 196 = "Eigentumswohnungen"
+_HOUSES = ("s-haus-kaufen", "c208")
+_APARTMENTS = ("s-wohnung-kaufen", "c196")
+_CATEGORIES = {"house": (_HOUSES,), "apartment": (_APARTMENTS,)}
+_NO_HITS_RE = re.compile(r"Es wurden (?:leider )?keine Ergebnisse")
 
 CORRIDOR_LOCATION_ID = _HC.kleinanzeigen_location_id if _HC.configured else ""
 CORRIDOR_RADIUS_KM = _HC.kleinanzeigen_radius_km if _HC.configured else 0
@@ -104,19 +109,26 @@ _DEFAULT_SLUG = next(iter(_CITY_SLUGS.values())) if _CITY_SLUGS else ""
 
 
 async def search(criteria: SearchCriteria) -> list[Listing]:
+    # The location id and the radius choose the place and cover the whole corridor;
+    # the slug is only the readable part of the address.
     slug = _CITY_SLUGS.get(criteria.area.strip().lower(), _DEFAULT_SLUG)
-    url = f"{BASE}/{CATEGORY_PATH}/{slug}/c208{CORRIDOR_LOCATION_ID}r{CORRIDOR_RADIUS_KM}"
-
+    found: dict[str, Listing] = {}
     async with _common.client() as c:
-        resp = await c.get(url)
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code}")
-        html = resp.text
+        for path, category in _CATEGORIES.get(criteria.property_type, (_HOUSES, _APARTMENTS)):
+            resp = await c.get(f"{BASE}/{path}/{slug}/{category}{CORRIDOR_LOCATION_ID}r{CORRIDOR_RADIUS_KM}")
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            for lst in _read_page(resp.text):
+                if criteria.matches(lst):
+                    found.setdefault(lst.id, lst)
+    return list(found.values())
 
+
+def _read_page(html: str) -> list[Listing]:
     soup = BeautifulSoup(html, "html.parser")
     ads = soup.select("article[data-adid]")
-    if not ads and "/s-anzeige/" in html:
-        raise RuntimeError("page layout not recognised")
+    if not ads and not _NO_HITS_RE.search(html):
+        raise _common.layout_error("no ad cards (a changed page, or a bot check)")
     out: list[Listing] = []
     for ad in ads:
         adid = ad.get("data-adid") or ""
@@ -146,7 +158,7 @@ async def search(criteria: SearchCriteria) -> list[Listing]:
         if not adid or not title:
             continue
 
-        lst = Listing(
+        out.append(Listing(
             source="kleinanzeigen",
             source_id=str(adid),
             url=link,
@@ -158,8 +170,8 @@ async def search(criteria: SearchCriteria) -> list[Listing]:
             postcode=postcode,
             city=_extract_city(loc_text, postcode),
             raw={"loc_text": loc_text},
-        )
-        if criteria.matches(lst):
-            out.append(lst)
+        ))
 
+    if ads and not out:
+        raise _common.layout_error(f"none of the {len(ads)} ad cards can be read")
     return out

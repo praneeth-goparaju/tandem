@@ -41,7 +41,7 @@ def test_protected_lists_match_the_rules() -> None:
         ".obsidian/",
         ".trash/",
     )
-    assert OWNER_ONLY == ("01 - Daily Notes/Action Queue.md",)
+    assert OWNER_ONLY == ("01 - Daily Notes/Action Queue.md", "11 - Templates/Daily Note.md")
     assert OWNER_ONLY == owner_only_paths(VaultLayout())
 
 
@@ -222,3 +222,12 @@ def test_check_readable_refuses_hidden_parts(vault: Path) -> None:
     with pytest.raises(PathRefused):
         check_readable(vault, "Notes/../.claude/x.json")
     assert check_readable(vault, "Notes/a.md") == resolve_in_vault(vault, "Notes/a.md")
+
+
+def test_protected_paths_from_the_settings_refuse_notes_and_folders(vault: Path) -> None:
+    extra = (*OWNER_ONLY, "Working with Claude.md", "Rules/")
+    for rel in ("Working with Claude.md", "working with claude.md", "Rules/Tone.md", "Rules"):
+        with pytest.raises(PathRefused, match="owner-only"):
+            check_writable(vault, rel, owner_only=extra)
+    for rel in ("Working with Claude 2.md", "Notes/Working with Claude.md", "Rules of thumb.md"):
+        assert check_writable(vault, rel, owner_only=extra).name == rel.rsplit("/", 1)[-1]

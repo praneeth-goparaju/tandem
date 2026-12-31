@@ -310,3 +310,33 @@ def test_promote_rejects_notes_directory_outside_vault(
     assert not result.get("retryable", False)
     assert "inside the configured vault" in result["result"]
     assert not outside.exists()
+
+
+def test_an_item_whose_promotion_failed_can_be_decided_again(isolated_db, isolated_vault) -> None:
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+    from src.memory import store
+
+    def claimed(number: int) -> str:
+        intake_id = store.intake_add("capture-box", f"mc:{number}", "capture", f"Text {number}")
+        action_id = f"promote-{number}"
+        queue.insert(Action(
+            id=action_id, type=ActionType.PROMOTE_INTAKE, payload={"intake_id": intake_id},
+            rationale="test",
+        ))
+        assert queue.transition_status(action_id, "pending", "approved")
+        assert store.intake_claim_promotion(intake_id, action_id)
+        return intake_id
+
+    first, second = claimed(1), claimed(2)
+    assert store.intake_pending() == []
+    assert not store.intake_mark(first, "dismissed")
+    assert not store.intake_claim_promotion(first, "another")
+
+    for number in (1, 2):
+        assert queue.transition_status(f"promote-{number}", "approved", "failed", result="disk full")
+
+    assert [row["id"] for row in store.intake_pending()] == [first, second]
+    assert store.intake_mark(first, "dismissed")
+    assert store.intake_claim_promotion(second, "another")
+    assert not store.intake_claim_promotion(second, "third")

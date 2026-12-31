@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import UTC, datetime
 
 from src.brain.atomic_io import atomic_write_text, confined_path, read_regular_text
 from src.brain.occasions import store
@@ -22,7 +21,7 @@ _CHECKED_THREAD_RE = re.compile(r"(?:^|\s—\s)\[[xX]\]\s+")
 
 
 def _today() -> str:
-    return datetime.now(UTC).date().isoformat()
+    return store.local_date().isoformat()
 
 
 def _template(name: str) -> str:
@@ -59,6 +58,11 @@ def append_entry(person_id: str, text: str, section: str = "Timeline",
         raise ValueError("empty entry text")
 
     rel = store.dossier_path(p)
+    if others := store.sharing_note(p):
+        raise ValueError(
+            f"{person_id} and {', '.join(others)} have the same note, '{rel}'. Nothing was written. "
+            "Set a different `dossier` for one of them in people.yaml first."
+        )
     try:
         path = confined_path(config.VAULT_PATH, rel)
     except ValueError as e:

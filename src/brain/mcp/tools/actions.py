@@ -30,10 +30,11 @@ from src.brain.actions.types import (
     Risk,
     validate_vault_note_path,
 )
-from src.brain.atomic_io import confined_path, read_regular_text
+from src.brain.atomic_io import confined_path, read_regular_text_exact
 from src.brain.mcp._common import _bracket, _err, _ok, _wrap_external, notifier
 from src.brain.mcp.caller_context import ToolCaller, require_current_caller
 from src.brain.mcp.tool_registry import brain_tool
+from src.brain.runtime.loader import resolve_user_dir
 from src.brain.runtime.vault_paths import path_in_vault_paths
 from src.db import short_id
 
@@ -197,24 +198,44 @@ def _normalize_expiry(value: object, *, now: datetime) -> tuple[str | None, str 
     return expiry.isoformat(timespec="seconds"), None
 
 
+def read_risk_policy() -> tuple[dict[str, str], list[tuple[Path, str]]]:
+    """The shipped levels with the owner's on top, and what is wrong in the two files."""
+    import yaml
+
+    out: dict[str, str] = {}
+    problems: list[tuple[Path, str]] = []
+    for folder in (_REPO_ROOT / "config", resolve_user_dir(_REPO_ROOT)):
+        path = folder / "risk_policy.yaml"
+        if not path.exists():
+            continue
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            problems.append((path, f"risk_policy.yaml cannot be read: {type(exc).__name__}"))
+            continue
+        levels = data.get("defaults") if isinstance(data, dict) else None
+        if not isinstance(levels, dict):
+            if data:
+                problems.append((path, "risk_policy.yaml needs the levels under 'defaults:'"))
+            continue
+        for action_type, risk in levels.items():
+            if action_type not in _VALID_TYPES:
+                problems.append((path, f"'{action_type}' is not an action type"))
+            elif risk not in _VALID_RISKS:
+                problems.append(
+                    (path, f"{action_type}: {risk!r} is not one of {sorted(_VALID_RISKS)}")
+                )
+            else:
+                out[action_type] = risk
+    return out, problems
+
+
 @lru_cache(maxsize=1)
 def _risk_policy() -> dict[str, str]:
-    import yaml
-    out: dict[str, str] = {}
-    for path in (_REPO_ROOT / "config" / "risk_policy.yaml",
-                 _REPO_ROOT / "user" / "risk_policy.yaml"):
-        if path.exists():
-            try:
-                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-                for atype, risk in (data.get("defaults") or {}).items():
-                    if risk in _VALID_RISKS:
-                        out[atype] = risk
-                    else:
-                        log.warning("risk_policy.yaml: %s has invalid risk %r (valid: %s)",
-                                    atype, risk, sorted(_VALID_RISKS))
-            except yaml.YAMLError as e:
-                log.warning("risk_policy.yaml parse error in %s: %s", path, e)
-    return out
+    levels, problems = read_risk_policy()
+    for path, problem in problems:
+        log.warning("%s: %s", path, problem)
+    return levels
 
 
 def _snapshot_prerequisite_error(type_: str, payload: dict) -> str | None:
@@ -365,7 +386,7 @@ async def _check_vault_line(payload: dict) -> str | None:
     rel = payload["path"]
     try:
         existing = await asyncio.to_thread(
-            read_regular_text, confined_path(VAULT_PATH, rel)
+            read_regular_text_exact, confined_path(VAULT_PATH, rel)
         )
         insertion = insert_after_anchor(
             existing, payload["anchor"], payload["text"]
@@ -740,7 +761,7 @@ def _sees_every_area(caller: ToolCaller) -> bool:
         "List actions currently in the queue, one entry each with its id, the area "
         "that proposed it, its type and its risk. Use status='pending' to see what's "
         "awaiting approval, 'approved' to see what's about to run, 'executed' or "
-        "'failed' for recent history. The council uses this to dedupe before "
+        "'failed' for recent history, newest first. The council uses this to dedupe before "
         "proposing new actions. A run sees its own area's actions, a chat in the "
         "shared channel the actions of the shared areas, and a chat in the direct "
         "messages and the closing run every area's."
@@ -769,13 +790,13 @@ async def list_pending_actions(args):
     except PermissionError as exc:
         return _err(str(exc))
     if caller.areas is not None:
-        rows = queue.list_by_status(status, limit=limit, origin_areas=sorted(caller.areas))
+        rows = queue.list_by_status(status, limit=limit + 1, origin_areas=sorted(caller.areas))
     elif _sees_every_area(caller):
-        rows = queue.list_by_status(status, limit=limit)
+        rows = queue.list_by_status(status, limit=limit + 1)
     else:
         rows = queue.list_by_status(
             status,
-            limit=limit,
+            limit=limit + 1,
             origin_agent=caller.agent,
             origin_area=caller.area or caller.agent,
         )
@@ -783,7 +804,7 @@ async def list_pending_actions(args):
         return _ok(f"No actions in status '{status}'.")
 
     lines: list[str] = []
-    for r in rows:
+    for r in rows[:limit]:
         lines.append(
             f"id={_bracket(r['id'])} | area={_bracket(r.get('origin_area'))} "
             f"| type={_bracket(r['type'])} | risk={_bracket(r['risk'])}\n"
@@ -796,6 +817,7 @@ async def list_pending_actions(args):
         effect = "\n".join(review.summary_lines) if review.approvable else review.reason
         if effect:
             lines.append(_wrap_external(effect, source="pending-action/effect"))
+    if len(rows) > limit:
+        shown = "oldest" if status in ("pending", "approved") else "newest"
+        lines.append(f"(the {shown} {limit}; there are more, ask with a higher limit)")
     return _ok("\n".join(lines))
-
-

@@ -18,9 +18,9 @@ from src.brain.connector.change_log import (
     WRITE_TOOLS,
     Change,
     main,
-    outside_friday,
+    outside_connector,
     render,
-    through_friday,
+    through_connector,
 )
 from src.brain.connector.config import ConnectorConfig
 from src.brain.connector.people import Person
@@ -79,7 +79,7 @@ def test_two_people_give_two_rows_with_local_times(audit_dir: Path) -> None:
             _line("2026-11-18T09:00:00+00:00", "vault_read", "Notes/C.md", person="alex"),
         ],
     )
-    changes = through_friday(audit_dir, DAY, ZONE)
+    changes = through_connector(audit_dir, DAY, ZONE)
     assert changes == [
         Change("09:15", "alex", "vault_append", "Notes/A.md"),
         Change("14:40", "sam", "vault_create", "Notes/B.md"),
@@ -108,9 +108,9 @@ def test_a_day_spans_two_monthly_files(audit_dir: Path) -> None:
             _line("2026-12-01T23:00:00+00:00", "vault_create", "Notes/Next.md"),
         ],
     )
-    notes = [c.note for c in through_friday(audit_dir, date(2026, 12, 1), ZONE)]
+    notes = [c.note for c in through_connector(audit_dir, date(2026, 12, 1), ZONE)]
     assert notes == ["Notes/Late.md", "Notes/Morning.md", "Notes/Last.md"]
-    first = through_friday(audit_dir, date(2026, 12, 1), ZONE)[0]
+    first = through_connector(audit_dir, date(2026, 12, 1), ZONE)[0]
     assert first.time == "00:30"
 
 
@@ -124,7 +124,7 @@ def test_error_and_held_lines_are_left_out(audit_dir: Path) -> None:
             _line("2026-11-18T08:02:00+00:00", "vault_append", "Notes/B.md"),
         ],
     )
-    assert [c.note for c in through_friday(audit_dir, DAY, ZONE)] == ["Notes/B.md"]
+    assert [c.note for c in through_connector(audit_dir, DAY, ZONE)] == ["Notes/B.md"]
 
 
 def test_confirmed_held_edit_shows_the_note_once_under_the_confirming_person(
@@ -151,7 +151,7 @@ def test_confirmed_held_edit_shows_the_note_once_under_the_confirming_person(
             ),
         ],
     )
-    changes = through_friday(audit_dir, DAY, ZONE)
+    changes = through_connector(audit_dir, DAY, ZONE)
     assert changes == [Change("09:05", "alex", "vault_edit_confirm", "Notes/Held.md")]
     text = render(DAY, changes, [], NAMES)
     assert text.count("[[Notes/Held]]") == 1
@@ -172,7 +172,7 @@ def test_undo_finds_its_note_in_an_earlier_day(audit_dir: Path) -> None:
             _line("2026-11-18T08:01:00+00:00", "vault_undo", "edit-unknown"),
         ],
     )
-    changes = through_friday(audit_dir, DAY, ZONE)
+    changes = through_connector(audit_dir, DAY, ZONE)
     assert [c.note for c in changes] == ["Notes/Old.md", "(note not in the log)"]
     assert "undid an edit in | [[Notes/Old]]" in render(DAY, changes, [], NAMES)
 
@@ -188,7 +188,7 @@ def test_undo_of_a_confirmed_edit_finds_the_note_through_the_held_id(audit_dir: 
             _line("2026-11-18T08:00:00+00:00", "vault_undo", "edit-2"),
         ],
     )
-    assert [c.note for c in through_friday(audit_dir, DAY, ZONE)] == ["Notes/H.md"]
+    assert [c.note for c in through_connector(audit_dir, DAY, ZONE)] == ["Notes/H.md"]
 
 
 def test_a_matching_line_must_be_earlier(audit_dir: Path) -> None:
@@ -200,7 +200,7 @@ def test_a_matching_line_must_be_earlier(audit_dir: Path) -> None:
             _line("2026-11-18T09:00:00+00:00", "vault_edit", "Notes/Later.md", result_id="edit-5"),
         ],
     )
-    notes = [c.note for c in through_friday(audit_dir, DAY, ZONE)]
+    notes = [c.note for c in through_connector(audit_dir, DAY, ZONE)]
     assert notes == ["(note not in the log)", "Notes/Later.md"]
 
 
@@ -210,7 +210,7 @@ def test_open_item_shows_the_outcome(audit_dir: Path) -> None:
         "2026-11",
         [_line("2026-11-18T08:00:00+00:00", "open_item_add", "Call the plumber | Friday")],
     )
-    changes = through_friday(audit_dir, DAY, ZONE)
+    changes = through_connector(audit_dir, DAY, ZONE)
     assert changes[0].note == "Actions: Call the plumber | Friday"
     text = render(DAY, changes, [], NAMES)
     assert "| open item | Actions: Call the plumber \\| Friday |" in text
@@ -230,7 +230,7 @@ def test_old_lines_without_a_person_belong_to_the_empty_prefix_person(audit_dir:
         icloud_imap_user=None, reminder_lists=None, calendars=None,
         layout=_layout("01 - Daily Notes/Sam"), instructions_overlay=Path("y"),
     )
-    changes = through_friday(audit_dir, DAY, ZONE, people=(sam, alex))
+    changes = through_connector(audit_dir, DAY, ZONE, people=(sam, alex))
     assert changes == [Change("09:00", "alex", "vault_append", "Notes/A.md")]
     assert "| 09:00 | Alex | added to |" in render(DAY, changes, [], NAMES)
 
@@ -260,11 +260,11 @@ def test_damaged_lines_never_stop_the_reader(audit_dir: Path) -> None:
             _line("2026-11-18T08:00:00+00:00", "vault_create", "Notes/Fine.md"),
         ],
     )
-    assert [c.note for c in through_friday(audit_dir, DAY, ZONE)] == ["Notes/Fine.md"]
+    assert [c.note for c in through_connector(audit_dir, DAY, ZONE)] == ["Notes/Fine.md"]
 
 
 def test_a_missing_audit_folder_gives_no_changes(tmp_path: Path) -> None:
-    assert through_friday(tmp_path / "nowhere", DAY, ZONE) == []
+    assert through_connector(tmp_path / "nowhere", DAY, ZONE) == []
 
 
 def test_append_without_a_path_is_that_persons_daily_note(audit_dir: Path) -> None:
@@ -279,7 +279,7 @@ def test_append_without_a_path_is_that_persons_daily_note(audit_dir: Path) -> No
             _line("2026-11-18T10:00:00+00:00", "vault_append", "", person="alex"),
         ],
     )
-    changes = through_friday(audit_dir, DAY, ZONE, people=(alex, sam))
+    changes = through_connector(audit_dir, DAY, ZONE, people=(alex, sam))
     assert [c.note for c in changes] == [
         "01 - Daily Notes/Sam/2026/11/2026-11-18.md",
         "01 - Daily Notes/2026/11/2026-11-18.md",
@@ -358,61 +358,61 @@ def _two_nights(backup: Backup) -> None:
     backup.commit("2026-11-18T23:50:00+01:00")
 
 
-def test_outside_friday_lists_what_changed_and_was_not_through_friday(backup: Backup) -> None:
+def test_outside_connector_lists_what_changed_and_was_not_through_connector(backup: Backup) -> None:
     _two_nights(backup)
-    outside = outside_friday(backup.repo, DAY, {"Notes/Through.md"}, zone=ZONE)
+    outside = outside_connector(backup.repo, DAY, {"Notes/Through.md"}, zone=ZONE)
     assert outside == ["Notes/Brand New.md", "Notes/Outside.md", "Notes/Same.md"]
 
 
-def test_outside_friday_ignores_a_commit_after_the_day(backup: Backup) -> None:
+def test_outside_connector_ignores_a_commit_after_the_day(backup: Backup) -> None:
     _two_nights(backup)
     backup.write("Notes/Next Day.md", "n")
     backup.commit("2026-11-19T23:50:00+01:00")
-    assert "Notes/Next Day.md" not in outside_friday(backup.repo, DAY, set(), zone=ZONE)
+    assert "Notes/Next Day.md" not in outside_connector(backup.repo, DAY, set(), zone=ZONE)
 
 
-def test_outside_friday_is_empty_without_a_commit_on_the_day(backup: Backup) -> None:
+def test_outside_connector_is_empty_without_a_commit_on_the_day(backup: Backup) -> None:
     backup.write("Notes/A.md", "one")
     backup.commit("2026-11-17T23:50:00+01:00")
     backup.write("Notes/A.md", "two")
     backup.commit("2026-11-19T23:50:00+01:00")
-    assert outside_friday(backup.repo, DAY, set(), zone=ZONE) == []
+    assert outside_connector(backup.repo, DAY, set(), zone=ZONE) == []
 
 
-def test_outside_friday_is_empty_without_an_earlier_commit(backup: Backup) -> None:
+def test_outside_connector_is_empty_without_an_earlier_commit(backup: Backup) -> None:
     backup.write("Notes/A.md", "one")
     backup.commit("2026-11-18T23:50:00+01:00")
-    assert outside_friday(backup.repo, DAY, set(), zone=ZONE) == []
+    assert outside_connector(backup.repo, DAY, set(), zone=ZONE) == []
 
 
-def test_outside_friday_is_empty_for_a_missing_repository(tmp_path: Path) -> None:
-    assert outside_friday(tmp_path / "no-such.git", DAY, set(), zone=ZONE) == []
+def test_outside_connector_is_empty_for_a_missing_repository(tmp_path: Path) -> None:
+    assert outside_connector(tmp_path / "no-such.git", DAY, set(), zone=ZONE) == []
 
 
-def test_outside_friday_is_empty_for_an_empty_repository(backup: Backup) -> None:
-    assert outside_friday(backup.repo, DAY, set(), zone=ZONE) == []
+def test_outside_connector_is_empty_for_an_empty_repository(backup: Backup) -> None:
+    assert outside_connector(backup.repo, DAY, set(), zone=ZONE) == []
 
 
-def test_outside_friday_is_empty_when_the_folder_is_not_a_repository(tmp_path: Path) -> None:
+def test_outside_connector_is_empty_when_the_folder_is_not_a_repository(tmp_path: Path) -> None:
     (tmp_path / "plain").mkdir()
-    assert outside_friday(tmp_path / "plain", DAY, set(), zone=ZONE) == []
+    assert outside_connector(tmp_path / "plain", DAY, set(), zone=ZONE) == []
 
 
-def test_outside_friday_is_empty_when_git_is_not_found(
+def test_outside_connector_is_empty_when_git_is_not_found(
     backup: Backup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _two_nights(backup)
     monkeypatch.setenv("PATH", "/nonexistent")
-    assert outside_friday(backup.repo, DAY, set(), zone=ZONE) == []
+    assert outside_connector(backup.repo, DAY, set(), zone=ZONE) == []
 
 
-def test_open_items_made_through_friday_are_not_listed_as_outside(backup: Backup) -> None:
+def test_open_items_made_through_connector_are_not_listed_as_outside(backup: Backup) -> None:
     backup.write("Notes/A.md", "one")
     backup.commit("2026-11-17T23:50:00+01:00")
     backup.write("Actions/Call the plumber.md", "x")
     backup.write("Actions/Typed by hand.md", "y")
     backup.commit("2026-11-18T23:50:00+01:00")
-    outside = outside_friday(
+    outside = outside_connector(
         backup.repo, DAY, set(), zone=ZONE, open_items_dir="Actions", open_items_made=1
     )
     assert len(outside) == 1
@@ -438,7 +438,7 @@ def test_render_a_full_note() -> None:
         "\n"
         "# Change log 2026-11-18\n"
         "\n"
-        "## Through Friday\n"
+        "## Through the connector\n"
         "\n"
         "| Time | Person | Change | Note |\n"
         "| --- | --- | --- | --- |\n"
@@ -447,7 +447,7 @@ def test_render_a_full_note() -> None:
         "| 11:00 | Sam | open item | Actions: Buy milk |\n"
         "| 12:00 | ghost | undid an edit in | (note not in the log) |\n"
         "\n"
-        "## Changed outside Friday\n"
+        "## Changed outside the connector\n"
         "\n"
         "- [[Notes/Outside]]\n"
         "- [[Attachments/x.png]]\n"
@@ -458,7 +458,7 @@ def test_render_a_full_note() -> None:
 def test_render_with_nothing_says_so_in_a_sentence() -> None:
     text = render(DAY, [], [], NAMES)
     assert "\u2014" not in text
-    assert "Nothing was changed through Friday on this day." in text
+    assert "Nothing was changed through the connector on this day." in text
     assert "No other changed notes were found in the nightly backup." in text
     assert "| Time |" not in text
 
@@ -524,7 +524,7 @@ def test_main_writes_the_note_and_a_second_run_leaves_it_alone(
     assert "| 09:15 | Alex | added to | [[Notes/Through]] |" in text
     assert "| 10:00 | Sam | created | [[Notes/New]] |" in text
     assert "[[01 - Daily Notes/Sam/2026/11/2026-11-18]]" in text
-    changed_outside = text.split("## Changed outside Friday")[1]
+    changed_outside = text.split("## Changed outside the connector")[1]
     assert "[[Notes/Outside]]" in changed_outside
     assert "[[Notes/Through]]" not in changed_outside
 
@@ -573,3 +573,18 @@ def test_main_reports_a_missing_settings_file_without_a_trace(
     monkeypatch.setattr(change_log, "load_config", refuse)
     assert main(["--day", "2026-11-18"]) == 1
     assert "settings" in capsys.readouterr().err
+
+
+def test_the_note_names_the_connector_and_not_a_day_of_the_week() -> None:
+    from src.brain.connector import change_log
+
+    note = change_log.render(DAY, [], [], {})
+    assert "## Through the connector" in note and "## Changed outside the connector" in note
+    assert "Nothing was changed through the connector on this day." in note
+    folder = Path(change_log.__file__).parent
+    named = [
+        f"{path.name}:{number}" for path in folder.rglob("*.py")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if "friday" in line.lower() and '"Thursday", "Friday"' not in line
+    ]
+    assert named == []

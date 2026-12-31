@@ -605,3 +605,31 @@ def _people(sam: str, alex: str = "    name: Alex\n    prefix: ''\n") -> str:
 def test_bad_people_are_refused_naming_the_key(tmp_path: Path, people: str, named: str) -> None:
     with pytest.raises(ValueError, match=re.escape(named)):
         load_config(_config_file(tmp_path, people))
+
+
+def _settings(tmp_path: Path, extra: str) -> Path:
+    return _write(
+        tmp_path / "vault_connector.yaml",
+        f"vault_path: ~/Vault\ndata_dir: {tmp_path / 'data'}\n"
+        f"public_url: https://vault.example.com\n{extra}",
+    )
+
+
+def test_protected_paths_are_read_and_tidied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert load_config(_settings(tmp_path, "")).protected_paths == ()
+    cfg = load_config(
+        _settings(tmp_path, "protected_paths:\n  - ' Working with Claude.md '\n  - Rules//Tone/\n")
+    )
+    assert cfg.protected_paths == ("Working with Claude.md", "Rules/Tone/")
+
+
+@pytest.mark.parametrize("value", ["a note", "[/etc/passwd]", "['../outside.md']", "['']", "[3]"])
+def test_protected_paths_refuse_what_is_not_a_place_in_the_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="protected_paths"):
+        load_config(_settings(tmp_path, f"protected_paths: {value}\n"))

@@ -1,10 +1,10 @@
 """Write one change log note per day from the audit log and the nightly backup.
 
 ``python -m src.brain.connector.change_log`` writes ``Change Log/YYYY-MM-DD.md``
-for yesterday (or for ``--day``). The note has two parts. **Through Friday** is
+for yesterday (or for ``--day``). The note has two parts. **Through the connector** is
 a table of every successful write the connector made that day, with the local
 time, the person and the kind of change; it comes from the audit log. **Changed
-outside Friday** lists the notes the nightly backup shows as changed that day
+outside the connector** lists the notes the nightly backup shows as changed that day
 that no connector write explains. A change typed in Obsidian or made by a Claude
 Code session cannot be tied to a person, because iCloud does not record who made
 it, so it appears only in the second part.
@@ -76,7 +76,7 @@ _WORDING = {
     "vault_undo": "undid an edit in",
     "open_item_add": "open item",
 }
-_NO_CHANGES = "Nothing was changed through Friday on this day."
+_NO_CHANGES = "Nothing was changed through the connector on this day."
 _NO_OUTSIDE = "No other changed notes were found in the nightly backup."
 
 
@@ -208,7 +208,7 @@ def _bounds(day: date, zone: tzinfo) -> tuple[datetime, datetime]:
     return start, end
 
 
-def through_friday(
+def through_connector(
     audit_dir: Path, day: date, zone: ZoneInfo, *, people: Sequence[Person] = ()
 ) -> list[Change]:
     """The successful writes of local ``day``, oldest first, from the audit files in ``audit_dir``.
@@ -271,10 +271,10 @@ def _hidden(path: str) -> bool:
     return any(part.startswith(".") for part in path.split("/"))
 
 
-def outside_friday(
+def outside_connector(
     backup_repo: Path,
     day: date,
-    friday_notes: Collection[str],
+    connector_notes: Collection[str],
     *,
     zone: tzinfo | None = None,
     open_items_dir: str = "",
@@ -282,7 +282,7 @@ def outside_friday(
 ) -> list[str]:
     """Paths that differ between the last backup before ``day`` and the last backup of ``day``.
 
-    ``friday_notes`` (notes changed through Friday), the Change Log folder and anything under a
+    ``connector_notes`` (notes changed through the connector), the Change Log folder and anything under a
     path part that starts with a dot are left out. An open item gets a file name the audit log
     does not hold, so up to ``open_items_made`` files newly added under ``open_items_dir`` are
     taken to be those. The result is empty when the repository, either commit or git itself is
@@ -299,7 +299,7 @@ def outside_friday(
     if done is None or done.returncode != 0:
         return []
     fields = done.stdout.split("\0")
-    known = {_clean_path(note) for note in friday_notes}
+    known = {_clean_path(note) for note in connector_notes}
     folder = _clean_path(open_items_dir) + "/" if open_items_dir else ""
     prefix = f"{CHANGE_LOG_DIR}/"
     found: list[tuple[str, bool]] = []
@@ -335,7 +335,7 @@ def _note_cell(change: Change) -> str:
 def render(
     day: date, changes: Sequence[Change], outside: Sequence[str], names: Mapping[str, str]
 ) -> str:
-    """The note for ``day``: frontmatter, the table of writes through Friday, the outside list."""
+    """The note for ``day``: frontmatter, the table of writes through the connector, the outside list."""
     lines = [
         "---",
         "type: change-log",
@@ -344,7 +344,7 @@ def render(
         "",
         f"# Change log {day.isoformat()}",
         "",
-        "## Through Friday",
+        "## Through the connector",
         "",
     ]
     if changes:
@@ -357,7 +357,7 @@ def render(
             )
     else:
         lines.append(_NO_CHANGES)
-    lines += ["", "## Changed outside Friday", ""]
+    lines += ["", "## Changed outside the connector", ""]
     if outside:
         lines += [f"- {_link(path)}" for path in outside]
     else:
@@ -400,17 +400,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     if on_disk_path(note).exists():
         return 0
-    changes = through_friday(config.data_dir / AUDIT_DIR, day, zone, people=config.people)
-    friday_notes = {
+    changes = through_connector(config.data_dir / AUDIT_DIR, day, zone, people=config.people)
+    connector_notes = {
         change.note
         for change in changes
         if change.tool != "open_item_add" and change.note != NOT_IN_LOG
     }
     made = sum(1 for change in changes if change.tool == "open_item_add")
-    outside = outside_friday(
+    outside = outside_connector(
         args.backup_repo,
         day,
-        friday_notes,
+        connector_notes,
         zone=zone,
         open_items_dir=config.layout.actions_dir,
         open_items_made=made,

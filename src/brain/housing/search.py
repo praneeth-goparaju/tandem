@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
-from . import require_configured
+from src.orchestrator.config import HOUSING_CORRIDOR as _HC
+
+from . import require_configured, scrapers
 from .models import TARGET_CITIES, TARGET_POSTCODES, Listing, SearchCriteria
-from .scrapers import search_all_reporting
 from .storage import (
     get_db,
     list_watches,
@@ -74,6 +76,18 @@ def _in_corridor(lst: Listing) -> bool:
     return any(target in addr for target in TARGET_CITIES)
 
 
+def check_area(area: str) -> None:
+    """Refuse a city outside the configuration: the portals would search the corridor and call it a hit."""
+    known = {
+        *_HC.city_aliases, *_HC.city_alias_groups, *_HC.kleinanzeigen_city_slugs, *_HC.immowelt_geo_ids,
+    }
+    if area.strip().lower() not in known:
+        raise ValueError(
+            f"{area.strip()!r} is not a configured city, so nothing was searched. "
+            f"Configured cities: {', '.join(_HC.cities)}."
+        )
+
+
 async def run_search_reporting(
     criteria: SearchCriteria,
     sources: list[str] | None = None,
@@ -81,7 +95,8 @@ async def run_search_reporting(
 ) -> tuple[list[Listing], dict[str, str]]:
     """Run a one-shot search, persist, and return the deduped list and the sources that failed."""
     require_configured()
-    raw, failures = await search_all_reporting(criteria, enabled=sources)
+    check_area(criteria.area)
+    raw, failures = await scrapers.search_all_reporting(criteria, enabled=sources)
     if strict_corridor:
         raw = [lst for lst in raw if _in_corridor(lst)]
     deduped = _dedup(raw)
@@ -91,25 +106,28 @@ async def run_search_reporting(
     return deduped, failures
 
 
-async def run_search(
-    criteria: SearchCriteria,
-    sources: list[str] | None = None,
-    strict_corridor: bool = True,
-) -> list[Listing]:
-    return (await run_search_reporting(criteria, sources, strict_corridor))[0]
+@dataclass(frozen=True)
+class WatchRun:
+    """What one saved search found, and by source why a source could not be searched."""
+
+    new: list[Listing]
+    failures: dict[str, str]
+    searched: bool
 
 
-async def run_watches() -> dict[str, list[Listing]]:
+async def run_watches() -> dict[str, WatchRun]:
     require_configured()
     conn = get_db()
-    watches = list_watches(conn)
-    results: dict[str, list[Listing]] = {}
-
-    for w in watches:
-        c = SearchCriteria(**w["criteria"])
-        listings = await run_search(c)
-        new_ids = record_watch_hits(conn, w["name"], [lst.id for lst in listings])
-        new_listings = [lst for lst in listings if lst.id in set(new_ids)]
-        results[w["name"]] = new_listings
-
+    results: dict[str, WatchRun] = {}
+    for w in list_watches(conn):
+        try:
+            listings, failures = await run_search_reporting(SearchCriteria(**w["criteria"]))
+        except ValueError as exc:
+            results[w["name"]] = WatchRun([], {"saved search": str(exc)}, searched=False)
+            continue
+        if len(failures) == len(scrapers.ALL_SCRAPERS):
+            results[w["name"]] = WatchRun([], failures, searched=False)
+            continue
+        new_ids = set(record_watch_hits(conn, w["name"], [lst.id for lst in listings]))
+        results[w["name"]] = WatchRun([lst for lst in listings if lst.id in new_ids], failures, searched=True)
     return results

@@ -535,7 +535,7 @@ def test_run_options_carry_the_runs_denied_list_and_scrubbed_env(
     assert options.allowed_tools == ["Read", "Edit"]
     assert options.disallowed_tools == [
         "Write", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task",
-        "WebSearch", "WebFetch", "Skill",
+        "WebSearch", "WebFetch", "Skill", "Read(**/.*)", "Read(**/.*/**)",
     ]
     assert "Edit" not in options.disallowed_tools
     assert options.agents is None
@@ -1481,3 +1481,34 @@ def test_an_edit_whose_previous_version_cannot_be_saved_is_refused(
     refused = asyncio.run(_ask(pre, "Edit", _change(note), tool_use_id="e1"))
     assert _decision(refused) == "deny"
     assert "previous version could not be saved" in refused["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_an_answer_finished_on_extra_usage_is_kept_and_later_runs_wait(isolated_db, vault: Path) -> None:
+    import time
+    notices = Notices()
+    fake = FakeQuery(_init(), _rejected(time.time() + 600), _result("Dinner is at seven."))
+    result = asyncio.run(ClaudeRunner(query_fn=fake, notify_fn=notices).run_reply(
+        "when is dinner?", dict(_AGENT), _ctx()))
+    assert (result["status"], result["error"]) == ("success", None)
+    assert result["response"] == "Dinner is at seven."
+    assert runner_mod.USAGE_LIMIT.active(time.time())
+    assert len(notices.sent) == 1
+
+
+@pytest.mark.parametrize("through", ["link", "real"])
+def test_a_note_behind_a_linked_folder_is_copied_to_the_backup_folder(tmp_path, monkeypatch, through):
+    monkeypatch.setenv("USER_DIR", str(tmp_path / "user"))
+    real = tmp_path / "cloud"
+    (real / "vault" / "Health").mkdir(parents=True)
+    note = real / "vault" / "Health" / "T.md"
+    note.write_text("Weight\n")
+    (tmp_path / "link").symlink_to(real)
+    vault_root = tmp_path / "link" / "vault"
+    given = (vault_root if through == "link" else real / "vault") / "Health" / "T.md"
+
+    target, shown = runner_mod._edit_target(vault_root, {"file_path": str(given)})
+    copy = runner_mod.keep_copy(target, shown)
+
+    assert shown == "Health/T.md"
+    assert copy is not None and copy.is_relative_to(tmp_path / "user" / "vault-edit-backups")
+    assert [p.name for p in note.parent.iterdir()] == ["T.md"]

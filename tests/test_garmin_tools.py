@@ -28,6 +28,10 @@ def _seed(dbmod, rows):
              r.get("body_battery_drained"), r.get("active_kilocalories"),
              r.get("total_kilocalories"), r.get("activities", "[]"),
              "2026-08-20T05:00:00"))
+        conn.execute(
+            "UPDATE garmin_days SET weight_kg=?, bmi=?, vo2_max=? WHERE date=?",
+            (r.get("weight_kg"), r.get("bmi"), r.get("vo2_max"), r["date"]),
+        )
     conn.commit()
 
 
@@ -130,6 +134,21 @@ def test_garmin_trends_aggregates_and_flags_missing(isolated_db):
     assert out["sleep_score"]["days_missing"] == 13
     assert out["hrv_last_night_avg"]["days_missing"] == 14
     assert out["steps"]["days_missing"] == 12
+
+
+def test_garmin_trends_averages_keep_a_decimal_and_lie_between_lowest_and_highest(isolated_db):
+    _import_tools()
+    _seed(isolated_db, [
+        {"date": "2026-08-16", "weight_kg": 71.6, "bmi": 23.6, "vo2_max": 46.4, "resting_hr": 55, "steps": 1001},
+        {"date": "2026-08-17", "weight_kg": 71.9, "bmi": 23.6, "vo2_max": 46.4, "resting_hr": 56, "steps": 1002},
+        {"date": "2026-08-18", "weight_kg": 71.6, "bmi": 23.6, "vo2_max": 46.4, "resting_hr": 56, "steps": 1002},
+    ])
+    out = _call("garmin_trends", {"days": 14})
+    assert [out[m]["avg"] for m in ("weight_kg", "bmi", "vo2_max", "resting_hr")] == [71.7, 23.6, 46.4, 55.7]
+    assert out["steps"]["avg"] == 1002
+    for metric, numbers in out.items():
+        if isinstance(numbers, dict) and numbers.get("avg") is not None:
+            assert numbers["min"] <= numbers["avg"] <= numbers["max"], metric
 
 
 def test_garmin_trends_splits_resting_heart_rate_into_overnight_and_daytime(isolated_db):

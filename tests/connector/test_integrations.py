@@ -251,6 +251,14 @@ def test_calendar_update_checks_the_events_calendar(tool_env: ToolEnv, handlers:
     assert len(handlers.payloads["calendar_update"]) == 1
 
 
+def test_the_choice_to_change_a_whole_series_reaches_the_handler(tool_env: ToolEnv, handlers: Handlers) -> None:
+    event = {"event_url": "https://x/f/1.ics", "summary": "A"}
+    _call_tool(tool_env, "calendar_update", event, SAM)
+    _call_tool(tool_env, "calendar_update", {**event, "whole_series": True}, SAM)
+
+    assert [p.get("whole_series") for p in handlers.payloads["calendar_update"]] == [None, True]
+
+
 def test_calendar_list_keeps_to_the_allowed_calendars(tool_env: ToolEnv, bridge: Bridge) -> None:
     every = _call_tool(tool_env, "calendar_list", {"date_from": "2026-12-01"}, SAM)
     named = _call_tool(tool_env, "calendar_list", {"calendar_name": "Family"}, SAM)
@@ -261,6 +269,36 @@ def test_calendar_list_keeps_to_the_allowed_calendars(tool_env: ToolEnv, bridge:
     assert every.splitlines() == [EVENT_LINES["Family"]]
     assert named == every
     assert refused == "ERROR: Sam can use these calendars: Family"
+
+
+def test_a_person_with_allowed_calendars_sees_that_events_are_missing(tmp_path: Path) -> None:
+    """Without the note, a list that was cut or a calendar that failed looks complete."""
+
+    def bridge(name: str, arguments: dict[str, Any]) -> str:
+        return "\n".join(
+            [
+                *EVENT_LINES.values(),
+                "NOTE: showing the first 100 of 125 events. Ask for fewer days.",
+                "NOTE: the calendar [Family] could not be read, so its events are missing here.",
+                "NOTE: the calendar [Family Private] could not be read, so its events are missing.",
+            ]
+        )
+
+    env = ToolEnv(vault=tmp_path, undo=UndoStore(tmp_path / "undo.db"), icloud=bridge)
+
+    assert _call_tool(env, "calendar_list", {}, SAM).splitlines() == [
+        EVENT_LINES["Family"],
+        "NOTE: showing the first 100 of 125 events. Ask for fewer days.",
+        "NOTE: the calendar [Family] could not be read, so its events are missing here.",
+    ]
+
+
+def test_only_notes_and_no_events_still_shows_the_notes(tmp_path: Path) -> None:
+    note = "NOTE: the calendar [Family] could not be read, so its events are missing here."
+    env = ToolEnv(
+        vault=tmp_path, undo=UndoStore(tmp_path / "undo.db"), icloud=lambda name, arguments: note
+    )
+    assert _call_tool(env, "calendar_list", {}, SAM).splitlines() == ["No events found.", note]
 
 
 def test_a_person_without_allowed_names_is_refused_nothing(

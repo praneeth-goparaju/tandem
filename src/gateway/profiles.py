@@ -69,6 +69,8 @@ SCHEDULED_TOOLS = READ_TOOLS | frozenset(
     }
 )
 
+WRITE_TOOLS = (TRUSTED_WRITE_TOOLS | SCHEDULED_TOOLS) - READ_TOOLS
+
 PROFILE_TOOLS = {
     "read": READ_TOOLS,
     "trusted": READ_TOOLS | TRUSTED_WRITE_TOOLS,
@@ -109,6 +111,8 @@ def load_profile(environment: Mapping[str, str]) -> Profile:
             "direct_action_types": [],
             "is_reply": False,
             "untrusted_input": True,
+            # Every call is its own process, so what was read before is not known here.
+            "outside_content": True,
         }
     elif name == "scheduled":
         # The backend treats a routine as an untrusted-input caller: it reads
@@ -136,6 +140,8 @@ def load_profile(environment: Mapping[str, str]) -> Profile:
             "direct_action_types": [],
             "is_reply": False,
             "untrusted_input": True,
+            # Every call is its own process, so what was read before is not known here.
+            "outside_content": True,
         }
     else:
         context = {

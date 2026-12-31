@@ -708,6 +708,33 @@ def test_on_reply_reply_fast_path_marks_done(routing_with_db, _owner_env):
     reply_routing.route_reply_to_area_agent.assert_not_called()
 
 
+@pytest.mark.parametrize("number, text", enumerate([
+    "Later today remind me to call her", "Done with step one, what next?",
+    "Skip Friday, book Monday?", "noted but why?", "not interested in the first, what about B?",
+]))
+def test_a_longer_reply_under_a_finding_goes_to_alfred(routing_with_db, _owner_env, number, text):
+    _seed_notification(routing_with_db.get_db(), agent="discovery", area="career",
+                       finding_id="f42", ts="q-ts-1")
+    asyncio.run(reply_routing.on_reply({
+        "type": "reply", "sender": "UOWNER", "text": text, "timestamp": f"longer-{number}",
+        "quoted_timestamp": "q-ts-1", "group_id": "CCAREER",
+    }))
+    _owner_env.assert_not_called()
+    assert reply_routing.route_reply_to_area_agent.call_args.args[0] == text
+
+
+@pytest.mark.parametrize("number, text", enumerate(["Done.", "skip!", "Not interested", "later "]))
+def test_a_bare_keyword_under_a_finding_marks_it(routing_with_db, _owner_env, number, text):
+    _seed_notification(routing_with_db.get_db(), agent="discovery", area="career",
+                       finding_id="f42", ts="q-ts-1")
+    asyncio.run(reply_routing.on_reply({
+        "type": "reply", "sender": "UOWNER", "text": text, "timestamp": f"bare-{number}",
+        "quoted_timestamp": "q-ts-1", "group_id": "CCAREER",
+    }))
+    _owner_env.assert_called_once()
+    reply_routing.route_reply_to_area_agent.assert_not_called()
+
+
 PRIVATE_LINE ="F-000001 Did the Garmin sync get fixed? (asked 14 Oct in Claude Code, brain)"
 SHARED_LINE = "F-000001 Who books the dentist? (asked 15 Oct in the shared channel)"
 SUMMARY = "Good morning. Two follow-ups need you today."
@@ -765,7 +792,7 @@ def _answer_under(parent, text="done", *, sender="UOWNER", channel=DIRECT_MESSAG
         "channel_type": "im" if channel == DIRECT_MESSAGES else "channel",
     }
     if from_bot is not None:
-        msg["quoted_from_bot"] = from_bot
+        msg["quoted_from_alfred"] = from_bot
     return msg
 
 
@@ -1349,6 +1376,23 @@ def test_on_reply_approval_button_is_idempotent(routing_with_db, _owner_env):
     }))
     assert first["outcome"] == "rejected"
     assert second["outcome"] == "already_resolved"
+    assert second["status"] == "rejected"
+
+
+def test_a_tap_without_a_delivered_review_is_refused_and_says_so(routing_with_db, _owner_env):
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+
+    queue.insert(Action(
+        id="abc123def456", type=ActionType.CREATE_REMINDER, payload={"title": "x"},
+        rationale="test", origin_agent="career", origin_area="career",
+    ))
+    answer = asyncio.run(reply_routing.on_reply({
+        "type": "approval", "sender": "UOWNER", "decision": "approved",
+        "action_id": "abc123def456", "group_id": "CCAREER", "timestamp": "button-9",
+    }))
+    assert answer["outcome"] == "refused"
+    assert queue.get("abc123def456")["status"] == "pending"
 
 
 def test_on_reply_approval_button_checks_area_authorization(
@@ -2204,7 +2248,13 @@ def test_a_message_that_addresses_alfred_is_answered(routing_with_db, monkeypatc
 
 def test_a_reply_in_a_thread_alfred_started_is_answered(routing_with_db, monkeypatch):
     assert _shared_message(routing_with_db, monkeypatch, text="and Sunday?",
-                           quoted_timestamp="7.7", quoted_from_bot=True)
+                           quoted_timestamp="7.7", quoted_from_alfred=True)
+
+
+def test_a_reply_under_another_apps_message_gets_no_reply(routing_with_db, monkeypatch):
+    assert not _shared_message(routing_with_db, monkeypatch, text="looks fine to me",
+                               quoted_timestamp="7.6", quoted_text="[calendar] Dinner, 19:00",
+                               quoted_from_alfred=False)
 
 
 def test_a_reply_in_a_thread_that_began_by_asking_alfred_is_answered(routing_with_db, monkeypatch):
@@ -2288,3 +2338,14 @@ def test_a_refused_thread_says_so_instead_of_staying_silent(routing_with_db, mon
         "type": "reply", "sender": "UOWNER", "text": "Alfred, hello", "timestamp": "9.9", "group_id": "CSHARED",
     }))
     assert sent == [("CSHARED", "9.9", reply_routing.THREAD_NOT_ANSWERABLE)]
+
+
+def test_the_fixed_answer_goes_to_the_thread_a_card_or_reminder_names(
+    routing_with_db, _owner_env, _paused
+):
+    asyncio.run(reply_routing.on_reply({
+        "type": "reply", "sender": "UOWNER", "text": "It is time", "group_id": "CCAREER",
+        "timestamp": "reminder:F-000012:2026-10-23T07:00:00", "reply_thread_ts": "1700.1",
+        "quoted_timestamp": "1700.1", "quoted_from_alfred": True,
+    }))
+    _paused.assert_awaited_once_with("career", "1700.1", reply_routing.AGENTS_PAUSED_REPLY)

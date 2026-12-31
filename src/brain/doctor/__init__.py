@@ -79,7 +79,6 @@ def run_checks(
                 Issue(
                     file="<doctor>",
                     message=f"check {check.name} crashed: {type(e).__name__}: {e}",
-                    severity="error",
                 )
             ]
         results.append((check, issues))

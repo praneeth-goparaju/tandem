@@ -345,7 +345,7 @@ def test_detects_concurrent_change_before_atomic_replace(
 
     def race_before_commit(target: Path, updated: str, expected: str) -> None:
         target.write_text(
-            action_notes._read_text_exact(target).replace("Ready.", "Changed elsewhere."),
+            action_notes.read_regular_text_exact(target).replace("Ready.", "Changed elsewhere."),
             encoding="utf-8",
         )
         real_write(target, updated, expected)
@@ -359,8 +359,8 @@ def test_detects_concurrent_change_before_atomic_replace(
     )
 
     assert "changed concurrently" in _text(result)
-    assert "Changed elsewhere." in action_notes._read_text_exact(path)
-    assert "status: next" in action_notes._read_text_exact(path)
+    assert "Changed elsewhere." in action_notes.read_regular_text_exact(path)
+    assert "status: next" in action_notes.read_regular_text_exact(path)
     assert not list(path.parent.glob(".*.tmp"))
 
 
@@ -416,5 +416,3 @@ def test_rejects_quoted_or_semantically_duplicate_managed_keys(isolated_vault) -
     )
     assert "duplicate key 'status'" in _text(result)
     assert path.read_bytes() == duplicated
-
-

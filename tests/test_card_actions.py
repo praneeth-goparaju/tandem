@@ -114,7 +114,7 @@ def test_ask_sends_the_label_to_alfred_in_the_cards_thread(env):
     click("card_ask", f"{card_id}:0")
     [ask] = env
     assert ask["type"] == "reply" and ask["text"] == "Draft a cover note"
-    assert (ask["quoted_timestamp"], ask["group_id"], ask["quoted_from_bot"]) == ("10.1", "DPRIV", True)
+    assert (ask["quoted_timestamp"], ask["group_id"], ask["quoted_from_alfred"]) == ("10.1", "DPRIV", True)
     assert ask["reply_thread_ts"] == "10.1"
 
 
@@ -132,3 +132,49 @@ def test_the_listener_turns_card_buttons_into_card_envelopes():
     envelope = _normalize_interactive(payload)
     assert (envelope["type"], envelope["action"], envelope["value"], envelope["target_timestamp"]) == (
         "card", "card_done", "7", "10.2")
+
+
+@pytest.fixture
+def real_approvals(env, monkeypatch):
+    """The card against the real on_reply, with one queued action."""
+    import importlib
+
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+
+    monkeypatch.undo()
+    module = importlib.import_module("src.orchestrator.reply_routing")
+    monkeypatch.setattr("src.orchestrator.registry.AGENT_REGISTRY", REGISTRY)
+    monkeypatch.setattr(module, "AGENT_REGISTRY", REGISTRY)
+    monkeypatch.setattr(module, "sender_identity", lambda sender: OWNER)
+    module._recent_events.clear()
+    queue.insert(Action(
+        id="abcdef123456", type=ActionType.CREATE_REMINDER, payload={"title": "x"},
+        rationale="r", origin_agent="humans", origin_area="humans",
+    ))
+    return queue
+
+
+@pytest.mark.parametrize("status", ["rejected", "expired", None])
+def test_a_card_says_approved_only_when_the_action_was_approved(isolated_db, real_approvals, status):
+    if status:
+        assert real_approvals.transition_status("abcdef123456", "pending", status)
+    card_id = posted(approvals=[{"id": "abcdef123456", "label": "Send wishes"}])
+
+    result = click("card_approve", f"{card_id}:0")
+
+    assert real_approvals.get("abcdef123456")["status"] == (status or "pending")
+    assert "Approved" not in json.dumps(result)
+    assert (status or "review") in result["ephemeral"]["text"]
+    assert not get_card(card_id)["card"].get("approved")
+    assert click("card_approve", f"{card_id}:0") == {}, "the same tap, delivered twice"
+
+
+def test_the_co_owner_who_drops_a_shared_card_is_named_in_the_record(env, isolated_db):
+    item = follow_up("shared")
+    card_id = posted(place="shared", channel="CSHARED", area="family", follow_up_id=item)
+    click("card_drop", str(card_id), who=CO_OWNER, channel="CSHARED")
+    [(who,)] = isolated_db.get_db().execute(
+        "SELECT actor FROM events WHERE action='follow_up_closed'"
+    ).fetchall()
+    assert who == "The Partner"

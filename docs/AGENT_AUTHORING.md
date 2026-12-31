@@ -320,15 +320,16 @@ modes:
     schedule: "0 7 * * *"
     pre: [housekeeping]
     parallel: [career, health, family]
-    sequential: [follow_up, alfred_private]
+    sequential: [alfred_private]
 ```
 
 User modes replace shipped modes by name; their lists are not deep-merged.
-Every referenced name must resolve to an agent. The shipped `all_morning` runs
-`follow_up` just before the closing run, so a deployment that defines its own
-`all_morning` in `user/modes.yaml` has to list `follow_up` itself, after any
-intake triage run and before `alfred_private`, or the follow-up run does not
-happen.
+Every referenced name must resolve to an agent. The follow-up run has its own
+shipped mode, `night` at 23:00, so a deployment that defines its own
+`all_morning` does not list `follow_up`: it would run twice a day and delay the
+morning cards. A `schedule` counts weekdays as cron does (0 and 7 are Sunday,
+1-5 is Monday to Friday); names such as `mon-fri` work too. When the daemon
+starts after the first `all_morning` time of the day, it runs that morning once.
 
 A mode whose last `sequential` agent is the private chat agent (`alfred_private`
 here) ends with a closing run. The agents before it store findings and proposals

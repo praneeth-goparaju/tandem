@@ -534,7 +534,7 @@ def test_main_syncs_a_week_with_today_and_stamps_the_sync(isolated_db, monkeypat
         garmin_sync, "run_once", lambda **kw: calls.append(kw) or {"days_synced": 7, "fetch_errors": 0}
     )
     garmin_sync.main()
-    assert calls == [{"days_back": 7, "include_today": True}]
+    assert [(c["days_back"], c["include_today"], c["garmin"]) for c in calls] == [(7, True, None)]
     stamp = isolated_db.get_db().execute(
         "SELECT value FROM daemon_state WHERE key = 'last_garmin_sync'"
     ).fetchone()
@@ -548,3 +548,52 @@ def test_main_does_nothing_when_garmin_is_off(isolated_db, monkeypatch, capsys):
     monkeypatch.setattr(garmin_sync, "run_once", lambda **kw: (_ for _ in ()).throw(AssertionError))
     garmin_sync.main()
     assert "off" in capsys.readouterr().out
+
+
+def test_a_failed_endpoint_keeps_what_an_earlier_run_stored(isolated_db):
+    """On a day's last sync a lost series is lost for good: the day is not asked for again."""
+    series = {"minHeartRate": 50, "heartRateValues": [[1, 50], [2, 61]]}
+    day = {"summary": _summary(steps=100, rhr=60), "heart_rates": series, "floors": {"up": 3}}
+    _run(isolated_db, FakeGarmin({"2026-08-19": day}), days_back=1)
+
+    class NoHeartRates(FakeGarmin):
+        def get_heart_rates(self, date: str) -> dict:
+            raise RuntimeError("503")
+
+    later = {**day, "summary": _summary(steps=200, rhr=60), "floors": {"up": 5}}
+    counts = _run(isolated_db, NoHeartRates({"2026-08-19": later}), days_back=1)
+
+    (row,) = _rows(isolated_db)
+    details = json.loads(row["health_details"])
+    assert details["heart_rates"] == series
+    assert details["floors"] == {"up": 5} and row["steps"] == 200
+    assert counts == {"days_synced": 1, "fetch_errors": 0, "failed_requests": 1}
+
+
+def test_details_that_were_never_read_are_left_out(isolated_db):
+    class NoSpo2(FakeGarmin):
+        def get_spo2_data(self, date: str) -> dict:
+            raise RuntimeError("503")
+
+    _run(isolated_db, NoSpo2({"2026-08-19": {"summary": _summary(steps=1)}}), days_back=1)
+
+    details = json.loads(_rows(isolated_db)[0]["health_details"])
+    assert "spo2" not in details and details["floors"] == {}
+
+
+def test_weight_and_muscle_mass_are_stored_in_kilograms(isolated_db):
+    """Garmin sends both in grams."""
+    from src.orchestrator import garmin_sync
+
+    class Scale:
+        def get_user_summary(self, day):
+            return _summary(steps=1000)
+
+        def get_body_composition(self, *_days):
+            return {"totalAverage": {"weight": 78500.0, "muscleMass": 35200, "bmi": 24.1}}
+
+        def __getattr__(self, _name):
+            return lambda *args, **kwargs: None
+
+    row = garmin_sync._fetch_day(Scale(), "2026-10-14")
+    assert (row["weight_kg"], row["muscle_mass_kg"], row["bmi"]) == (78.5, 35.2, 24.1)

@@ -214,7 +214,7 @@ The generic task tools use `TaskManager`:
 
 Agents can read tasks and queue idempotent task creation. Apple Reminders can
 also be completed by exact EventKit identifier through `complete_reminder`;
-the action is confirmation-gated and its saved completion state is read back.
+the action runs at once and its saved completion state is read back.
 Other task updates stay user-owned in the configured task app.
 
 ### Apple Reminders

@@ -6,14 +6,12 @@ import ssl
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from src.brain.mcp.tools._icloud import ICloudNotConfigured, require_creds
+from src.brain.mcp.tools._icloud import ICloudNotConfigured, open_imap, require_creds
 from src.orchestrator.config import (
     GMAIL_ADDRESS,
     GMAIL_APP_PASSWORD,
     ICLOUD_IMAP_USER,
 )
-
-NETWORK_TIMEOUT = 15.0
 
 
 class MailNotConfigured(RuntimeError):
@@ -75,7 +73,7 @@ def get_provider(
 
 @contextlib.contextmanager
 def imap_session(provider: MailProvider) -> Iterator[imaplib.IMAP4_SSL]:
-    client = imaplib.IMAP4_SSL(provider.imap_host, provider.imap_port, timeout=NETWORK_TIMEOUT)
+    client = open_imap(provider.imap_host, provider.imap_port)
     try:
         client.login(provider.login_user, provider.password)
         yield client

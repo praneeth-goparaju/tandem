@@ -55,7 +55,10 @@ accident. If a launchd job ever cannot read the keychain login, run
 The subscription's usage limits assume ordinary, individual use. The runner
 therefore runs one session at a time across the whole daemon. When Claude
 reports that the limit is reached, the run fails with `usage limit reached`,
-later runs are skipped until the reset time, and one Slack notice says so.
+later runs are skipped until the reset time, and one Slack notice says so. With
+extra usage turned on, Claude may still finish the answer it was working on: that
+answer is kept, and later runs are skipped all the same, so agents do not go on
+spending extra usage.
 
 ## Session isolation
 
@@ -84,7 +87,7 @@ list: a session that offers one without a grant is stopped.
 
 A session can receive these built-ins:
 
-- `Read`, `Glob` and `Grep`, limited to the vault. In the shared Slack place
+- `Read`, `Glob` and `Grep`, limited to the vault without its hidden files. In the shared Slack place
   they reach only the shared areas' `vault_paths`.
 - `Edit` and `Write`, only when the agent's frontmatter grants them and
   `BRAIN_DIRECT_EDITS` is not off. `run_guard.py` holds them to the agent's own

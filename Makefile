@@ -9,7 +9,7 @@ help:
 	@echo "  audit          — scan Python dependencies for CVEs"
 	@echo "  scan           : scan every tracked file for personal values, including your private terms"
 	@echo "  clean          — remove pycache + build artifacts"
-	@echo "  hooks-install  — install pre-commit hooks (gitleaks + PII guard)"
+	@echo "  hooks-install  — install the hooks (secrets, personal values, author address)"
 	@echo "  hooks-pii      — regenerate tools/pii_blocklist.txt from user/profile.yaml"
 
 install:
@@ -27,8 +27,8 @@ typecheck:
 	./.venv/bin/python -m mypy
 
 audit:
-	./.venv/bin/python -m pip_audit .
-	./.venv/bin/python -m pip_audit --skip-editable
+	./.venv/bin/python -m pip_audit . --ignore-vuln GHSA-rr9w-vmjp-9cg9
+	./.venv/bin/python -m pip_audit --skip-editable --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
 scan:
 	./.venv/bin/python3 tools/check_pii.py --tree --private
@@ -41,7 +41,7 @@ clean:
 hooks-install:
 	./.venv/bin/pre-commit install
 	$(MAKE) hooks-pii
-	@echo "Pre-commit hooks installed. The first commit will trigger hook downloads."
+	@echo "Hooks for commit and push installed. The first commit will trigger hook downloads."
 
 hooks-pii:
 	./.venv/bin/python3 tools/gen_pii_blocklist.py

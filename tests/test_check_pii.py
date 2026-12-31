@@ -455,3 +455,41 @@ def test_root_argument_takes_the_private_terms_from_this_repository(
 
     assert check_pii.main(["--tree", "--private", "--root", str(root)]) == 1
     assert "doc.md:1: private-term" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "setting", ["diff.mnemonicPrefix=true", "diff.noprefix=true", "color.ui=always", None]
+)
+@pytest.mark.parametrize("name", ["note.md", "Müller.md", "with space.md"])
+def test_the_commit_check_reads_the_diff_whatever_git_is_set_to(
+    tmp_path, monkeypatch, name, setting
+) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    if setting:
+        git("config", *setting.split("="))
+    (tmp_path / name).write_text("one\nask private-person about it\n", encoding="utf-8")
+    git("add", "-A")
+    monkeypatch.setattr(check_pii, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(check_pii, "load_blocklist", lambda: ["private-person"])
+
+    assert (name, 2, "ask private-person about it") in check_pii.staged_added_lines()
+    assert check_pii.main() == 1
+
+
+def test_a_diff_header_the_check_does_not_know_stops_the_commit(monkeypatch) -> None:
+    diff = "diff --git x/a y/a\n--- x/a\n+++ y/a\n@@ -0,0 +1 @@\n+text\n"
+    monkeypatch.setattr(check_pii.subprocess, "check_output", lambda *a, **k: diff)
+    with pytest.raises(SystemExit) as stopped:
+        check_pii.staged_added_lines()
+    assert stopped.value.code == 1
+
+
+def test_an_added_line_that_looks_like_a_header_is_read_as_text(tmp_path, monkeypatch) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "a.md").write_text("++ private-person\nnext private-person\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(check_pii, "REPO_ROOT", tmp_path)
+    assert [line for _, line, _ in check_pii.staged_added_lines()] == [1, 2]

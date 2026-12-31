@@ -10,15 +10,16 @@ import sys
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
 
 from src.brain.atomic_io import ensure_real_directory
 from src.orchestrator._tasks import spawn_tracked
 from src.orchestrator.config import TIMEZONE as TZ
 from src.orchestrator.config import USER_DIR
+from src.orchestrator.schedule import cron_trigger
 
 _LOG_FILE = Path(
     os.getenv("BRAIN_LOG_PATH", str(USER_DIR / "logs" / "tandem.log"))
@@ -116,10 +117,10 @@ async def _run_public_discovery(config) -> None:
 
 async def _run_local_backup() -> None:
     from src.orchestrator.config import MEMORY_DB_PATH, VAULT_PATH
-    from src.orchestrator.local_backup import BackupError, run_backup
+    from src.orchestrator.local_backup import BackupError, run_and_record
 
     try:
-        result = await asyncio.to_thread(run_backup, vault=Path(VAULT_PATH), database=Path(MEMORY_DB_PATH))
+        result = await asyncio.to_thread(run_and_record, vault=Path(VAULT_PATH), database=Path(MEMORY_DB_PATH))
     except BackupError as exc:
         log.error("local backup failed: %s", exc)
         return
@@ -204,9 +205,6 @@ async def _run_mode(mode: str):
     log.info(f"Job triggered: {mode}")
     if mode == "all_morning":
         try:
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
-
             from src.db import get_db
             today_str = datetime.now(ZoneInfo(str(TZ))).strftime("%Y-%m-%d")
             conn = get_db()
@@ -251,7 +249,7 @@ def create_scheduler() -> AsyncIOScheduler:
         display = _DISPLAY_NAMES.get(mode_name, mode_name)
         scheduler.add_job(
             _run_mode,
-            CronTrigger.from_crontab(spec.schedule, timezone=TZ),
+            cron_trigger(spec.schedule, timezone=TZ),
             args=[mode_name],
             id=mode_name,
             name=display,
@@ -270,7 +268,7 @@ def create_scheduler() -> AsyncIOScheduler:
     if public_discovery.enabled:
         scheduler.add_job(
             _run_public_discovery,
-            CronTrigger.from_crontab(public_discovery.schedule, timezone=TZ),
+            cron_trigger(public_discovery.schedule, timezone=TZ),
             args=[public_discovery],
             id="public_discovery",
             name="Public discovery collector",
@@ -281,10 +279,10 @@ def create_scheduler() -> AsyncIOScheduler:
     else:
         log.info("Public discovery collector disabled")
 
-    if os.getenv("BRAIN_BACKUP_EXPECTED", "").strip() == "1":
+    if os.getenv("BRAIN_BACKUP_EXPECTED", "").strip().casefold() in {"1", "offsite"}:
         scheduler.add_job(
             _run_backup_freshness_check,
-            CronTrigger.from_crontab("15 9 * * *", timezone=TZ),
+            cron_trigger("15 9 * * *", timezone=TZ),
             id="backup_freshness",
             name="Backup freshness monitor",
             max_instances=1,
@@ -294,7 +292,7 @@ def create_scheduler() -> AsyncIOScheduler:
 
     scheduler.add_job(
         _run_due_reminders,
-        CronTrigger.from_crontab("*/5 * * * *", timezone=TZ),
+        cron_trigger("*/5 * * * *", timezone=TZ),
         id="smart_reminders",
         name="Smart reminders",
         max_instances=1,
@@ -304,7 +302,7 @@ def create_scheduler() -> AsyncIOScheduler:
 
     scheduler.add_job(
         _run_local_backup,
-        CronTrigger.from_crontab("35 23 * * *", timezone=TZ),
+        cron_trigger("35 23 * * *", timezone=TZ),
         id="local_backup",
         name="Local backup (vault history and database copy)",
         max_instances=1,
@@ -318,7 +316,7 @@ def create_scheduler() -> AsyncIOScheduler:
 
     scheduler.add_job(
         _run_garmin_sync,
-        CronTrigger.from_crontab("0 7 * * *", timezone=TZ),
+        cron_trigger("0 7 * * *", timezone=TZ),
         kwargs={"days_back": 7, "include_today": True},
         id="garmin_sync",
         name="Garmin sync (daily)",
@@ -337,31 +335,19 @@ async def _maybe_catch_up_morning() -> None:
         log.info("BRAIN_AGENTS_PAUSED is set — skipping the morning catch-up.")
         return
 
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
     from src.db import get_db
     from src.orchestrator.registry import MODE_SPECS
 
-    morning_spec = MODE_SPECS.get("all_morning")
-    morning_hour = 5
-    if morning_spec and morning_spec.schedule:
-        try:
-            hour_field = morning_spec.schedule.split()[1]
-            if hour_field != "*":
-                morning_hour = min(int(h) for h in hour_field.replace("-", ",").split(","))
-        except (ValueError, IndexError) as e:
-            log.warning(
-                "could not parse morning schedule %r, defaulting to hour %d: %s",
-                morning_spec.schedule, morning_hour, e,
-            )
-
-    tz = ZoneInfo(str(TZ))
-    now_local = datetime.now(tz)
-    today_str = now_local.strftime("%Y-%m-%d")
-    if now_local.hour < morning_hour:
+    spec = MODE_SPECS.get("all_morning")
+    if spec is None or not spec.schedule:
+        return
+    now = datetime.now(ZoneInfo(str(TZ)))
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    first = cron_trigger(spec.schedule, TZ).get_next_fire_time(None, midnight)
+    if first is None or first > now:
         return
 
+    today_str = now.strftime("%Y-%m-%d")
     conn = get_db()
     row = conn.execute(
         "SELECT value FROM daemon_state WHERE key='last_morning_trigger'"

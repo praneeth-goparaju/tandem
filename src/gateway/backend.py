@@ -12,7 +12,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from src.gateway.profiles import WRITE_TOOLS
+
 _MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+# The backend gives an action 60 seconds and a mail batch 300 (`handler_timeout` in the
+# action executor), after it has started and looked at each mail.
+_TOOL_TIME_LIMITS = {"mail_archive_batch": 600.0}
+_LEAST_TIME_LIMIT_FOR_A_CHANGE = 120.0
+
+
+def tool_time_limit(name: object, default: float) -> float:
+    """Seconds a tool may take; stopping one that changes something leaves it half done."""
+    least = _LEAST_TIME_LIMIT_FOR_A_CHANGE if name in WRITE_TOOLS else 0.0
+    return max(default, _TOOL_TIME_LIMITS.get(str(name), least))
 
 
 class BackendError(RuntimeError):
@@ -97,7 +111,10 @@ class CommandBackend:
             command,
             cwd=self.settings.directory,
             request=request,
-            timeout_seconds=self.settings.timeout_seconds,
+            timeout_seconds=(
+                tool_time_limit((payload or {}).get("name"), self.settings.timeout_seconds)
+                if operation == "call" else self.settings.timeout_seconds
+            ),
             max_stdout_bytes=self.settings.max_output_bytes,
             max_stderr_bytes=min(self.settings.max_output_bytes, 64 * 1024),
             environment=environment,

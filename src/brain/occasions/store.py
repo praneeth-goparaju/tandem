@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 import yaml
+from pydantic import BaseModel, ValidationError
 
-from src.brain.atomic_io import atomic_write_text, read_regular_text
+from src.brain.atomic_io import atomic_write_text, exclusive_lock, read_regular_text
 from src.brain.occasions.models import (
     FestivalsFile,
     PeopleFile,
@@ -21,36 +24,71 @@ from src.orchestrator import config
 DOSSIER_DIR = "12 - People"
 
 
-def _load_yaml(path: Path) -> dict:
+class OccasionsFileError(ValueError):
+    """A file that exists but cannot be read. Never treat it as empty: the next save would erase it."""
+
+
+def _load[File: BaseModel](path: Path, model: type[File]) -> File:
     try:
-        return yaml.safe_load(read_regular_text(path)) or {}
-    except Exception:  # noqa: BLE001
-        return {}
+        return model.model_validate(yaml.safe_load(read_regular_text(path)) or {})
+    except FileNotFoundError:
+        return model()
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValidationError) as exc:
+        reason = " ".join(str(exc).split())[:300]
+        raise OccasionsFileError(
+            f"{path.name} cannot be read, so nothing was changed. Repair the file first: {reason}"
+        ) from exc
 
 
-def _atomic_write(path: Path, data: dict) -> None:
-    body = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    atomic_write_text(path, body)
+def _save(path: Path, model: BaseModel) -> None:
+    """Write the file, and keep the version before it as ``<name>.previous.yaml``."""
+    try:
+        before = read_regular_text(path)
+    except FileNotFoundError:
+        before = None
+    if before is not None:
+        atomic_write_text(
+            path.with_name(f"{path.stem}.previous{path.suffix}"), before,
+            mode=0o600, preserve_existing_mode=False,
+        )
+    atomic_write_text(path, yaml.safe_dump(model.model_dump(mode="json"), sort_keys=False, allow_unicode=True))
 
 
 def load_people() -> PeopleFile:
-    return PeopleFile.model_validate(_load_yaml(config.OCCASIONS_PEOPLE))
+    return _load(config.OCCASIONS_PEOPLE, PeopleFile)
 
 
 def save_people(people: PeopleFile) -> None:
-    _atomic_write(config.OCCASIONS_PEOPLE, people.model_dump(mode="json"))
+    _save(config.OCCASIONS_PEOPLE, people)
+
+
+@contextmanager
+def _people_to_change() -> Iterator[PeopleFile]:
+    """The people file, held until the caller has changed and saved it.
+
+    Tool calls and scheduled runs are separate processes; without the lock the
+    one that saves last erases what the other one saved.
+    """
+    with exclusive_lock(config.OCCASIONS_PEOPLE):
+        yield load_people()
 
 
 def load_festivals() -> FestivalsFile:
-    return FestivalsFile.model_validate(_load_yaml(config.OCCASIONS_FESTIVALS))
+    return _load(config.OCCASIONS_FESTIVALS, FestivalsFile)
 
 
 def load_voice() -> VoiceFile:
-    return VoiceFile.model_validate(_load_yaml(config.OCCASIONS_VOICE))
+    return _load(config.OCCASIONS_VOICE, VoiceFile)
 
 
 def save_voice(voice: VoiceFile) -> None:
-    _atomic_write(config.OCCASIONS_VOICE, voice.model_dump(mode="json"))
+    _save(config.OCCASIONS_VOICE, voice)
+
+
+@contextmanager
+def voice_to_change() -> Iterator[VoiceFile]:
+    with exclusive_lock(config.OCCASIONS_VOICE):
+        yield load_voice()
 
 
 def people_by_id() -> dict[str, Person]:
@@ -99,6 +137,12 @@ def dossier_path(person: Person) -> str:
     return f"{DOSSIER_DIR}/{safe}.md"
 
 
+def sharing_note(person: Person) -> list[str]:
+    """Ids of the other people whose diary note is the same file as this person's."""
+    note = dossier_path(person).casefold()
+    return [p.id for p in load_people().people if p.id != person.id and dossier_path(p).casefold() == note]
+
+
 def occasion_key(occasion: str, year: int) -> str:
     return f"{occasion}:{year}"
 
@@ -114,12 +158,12 @@ def stamp_reminded(person_id: str, occasion: str, year: int, ts: str | None = No
     Returns ``False`` when the person no longer exists, allowing the tool layer
     to surface stale ids instead of claiming a reminder was recorded.
     """
-    pf = load_people()
-    for p in pf.people:
-        if p.id == person_id:
-            p.last_reminded[occasion_key(occasion, year)] = ts or datetime.now(UTC).isoformat()
-            save_people(pf)
-            return True
+    with _people_to_change() as pf:
+        for p in pf.people:
+            if p.id == person_id:
+                p.last_reminded[occasion_key(occasion, year)] = ts or datetime.now(UTC).isoformat()
+                save_people(pf)
+                return True
     return False
 
 
@@ -142,64 +186,93 @@ def _slugify(s: str) -> str:
 
 def add_person(name: str, *, e164: str | None = None, tier: Tier = "close",
                in_scope: bool = False) -> Person:
-    pf = load_people()
-    ids = {p.id for p in pf.people}
-    base = _slugify(name)
-    pid, n = base, 2
-    while pid in ids:
-        pid = f"{base}-{n}"
-        n += 1
-    person = Person(id=pid, name=name, e164=e164, tier=tier, in_scope=in_scope)
-    pf.people.append(person)
-    save_people(pf)
-    return person
+    with _people_to_change() as pf:
+        ids = {p.id for p in pf.people}
+        base = _slugify(name)
+        pid, n = base, 2
+        while pid in ids:
+            pid = f"{base}-{n}"
+            n += 1
+        person = Person(id=pid, name=name, e164=e164, tier=tier, in_scope=in_scope)
+        taken = {dossier_path(p).casefold() for p in pf.people}
+        default = dossier_path(person)
+        note, n = default, 2
+        while note.casefold() in taken:
+            note = f"{default.removesuffix('.md')} ({n}).md"
+            n += 1
+        if note != default:
+            person.dossier = note
+        pf.people.append(person)
+        save_people(pf)
+        return person
 
 
 def update_person(person_id: str, **fields) -> Person | None:
-    pf = load_people()
-    for p in pf.people:
-        if p.id == person_id:
-            for k, v in fields.items():
-                if v is not None and hasattr(p, k):
-                    setattr(p, k, v)
-            save_people(pf)
-            return p
+    with _people_to_change() as pf:
+        for p in pf.people:
+            if p.id == person_id:
+                for k, v in fields.items():
+                    if v is not None and hasattr(p, k):
+                        setattr(p, k, v)
+                save_people(pf)
+                return p
     return None
+
+
+def _check_occasion(occasion: str, day: str | None, enabled: bool | None) -> None:
+    from src.brain.occasions.occasion_guard import is_real_day
+
+    if occasion in ("birthday", "anniversary"):
+        if day and not is_real_day(day):
+            raise ValueError(
+                f"{day!r} is not a real day. Use YYYY-MM-DD, or --MM-DD when the year is unknown. Nothing was changed."
+            )
+    elif enabled is not False:
+        known = sorted(load_festivals().festivals)
+        if occasion not in known:
+            raise ValueError(
+                f"{occasion!r} is not a festival in {config.OCCASIONS_FESTIVALS.name}, so no reminder would ever come. "
+                f"Known festivals: {', '.join(known) or 'none'}. Nothing was changed."
+            )
 
 
 def set_occasion(person_id: str, occasion: str, *, date: str | None = None,
                  enabled: bool | None = None) -> Person | None:
     """Set an occasion for a person. 'birthday'/'anniversary' set date + enabled
     (a date implies enabled); any other value is treated as a festival id to add
-    (enabled=False removes it). Returns the person, or None if not found."""
-    pf = load_people()
-    for p in pf.people:
-        if p.id != person_id:
-            continue
-        if occasion in ("birthday", "anniversary"):
-            flag = getattr(p.occasions, occasion)
-            if date is not None:
-                flag.date = date or None
-            if enabled is not None:
-                flag.enabled = enabled
-            elif date:
-                flag.enabled = True
-        else:
-            fests = set(p.occasions.festivals)
-            fests.discard(occasion) if enabled is False else fests.add(occasion)
-            p.occasions.festivals = sorted(fests)
-        save_people(pf)
-        return p
+    (enabled=False removes it). Returns the person, or None if not found.
+
+    Raises ValueError for a date that is not a real day and for a festival that
+    is not in festivals.yaml, because neither would ever lead to a reminder."""
+    _check_occasion(occasion, date, enabled)
+    with _people_to_change() as pf:
+        for p in pf.people:
+            if p.id != person_id:
+                continue
+            if occasion in ("birthday", "anniversary"):
+                flag = getattr(p.occasions, occasion)
+                if date is not None:
+                    flag.date = date or None
+                if enabled is not None:
+                    flag.enabled = enabled
+                elif date:
+                    flag.enabled = True
+            else:
+                fests = set(p.occasions.festivals)
+                fests.discard(occasion) if enabled is False else fests.add(occasion)
+                p.occasions.festivals = sorted(fests)
+            save_people(pf)
+            return p
     return None
 
 
 def bump_last_interaction(person_id: str, when: str | None = None) -> None:
-    pf = load_people()
-    for p in pf.people:
-        if p.id == person_id:
-            p.last_interaction = when or datetime.now(UTC).date().isoformat()
-            save_people(pf)
-            return
+    with _people_to_change() as pf:
+        for p in pf.people:
+            if p.id == person_id:
+                p.last_interaction = when or local_date().isoformat()
+                save_people(pf)
+                return
 
 
 def stay_in_touch_due(today: date) -> list[dict]:

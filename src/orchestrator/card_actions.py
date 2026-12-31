@@ -20,6 +20,20 @@ NOT_ALLOWED = "These buttons are not yours to use."
 _STATUS = {"card_done": "done", "card_later": "later", "card_drop": "dropped"}
 
 
+_APPROVED = ("approved", "executing", "executed")
+
+
+def _not_approved(outcome: dict) -> str:
+    if outcome.get("outcome") == "already_resolved" and outcome.get("status"):
+        return f"This action was already {outcome['status']}. Your tap changed nothing."
+    if outcome.get("outcome") == "refused":
+        return (
+            "This action cannot be approved here, because its exact review was not delivered. "
+            "It is still waiting. Nothing ran."
+        )
+    return "That approval did not go through. Nothing ran."
+
+
 def _allowed(card: dict, identity: dict | None) -> str | None:
     if identity is None:
         return OWNER_ONLY
@@ -43,15 +57,15 @@ def _redraw(card: dict) -> dict:
     ]}
 
 
-async def _finish(card: dict, action: str, today: str) -> None:
+async def _finish(card: dict, action: str, today: str, actor: str) -> None:
     item = card.get("follow_up_id")
     if item:
         if action == "card_done":
-            await close_follow_up(item, "done", actor="owner")
+            await close_follow_up(item, "done", actor=actor)
         elif action == "card_later":
             snooze_follow_up(item, until=(date.fromisoformat(today) + timedelta(days=1)).isoformat())
         elif action == "card_drop":
-            await close_follow_up(item, "dismissed", actor="owner")
+            await close_follow_up(item, "dismissed", actor=actor)
     set_card_status(card["id"], _STATUS[action])
 
 
@@ -73,7 +87,7 @@ async def act(msg: dict, identity: dict | None, *, today: str) -> dict:
 
     if action in _STATUS:
         if card["status"] == "open":
-            await _finish(card, action, today)
+            await _finish(card, action, today, str((identity or {}).get("name") or "owner"))
         return _redraw(get_card(card["id"]) or card)
 
     index = int(raw_index) if raw_index.isdigit() else -1
@@ -86,12 +100,14 @@ async def act(msg: dict, identity: dict | None, *, today: str) -> dict:
         outcome = await reply_routing.on_reply({
             "type": "approval", "decision": "approved", "action_id": action_id, "sender": sender,
             "group_id": channel, "timestamp": unique, "target_timestamp": card["detail_ts"],
-        }) or {}
-        if outcome.get("outcome") in ("approved", "already_resolved"):
+        })
+        if outcome is None:  # Slack delivered the same tap twice; the first one was answered
+            return {}
+        if outcome.get("outcome") == "approved" or outcome.get("status") in _APPROVED:
             stored = {**stored, "approved": sorted({*(stored.get("approved") or ()), action_id})}
             set_card_payload(card["id"], stored)
             return _redraw({**card, "card": stored})
-        return {"ephemeral": {"channel": channel, "text": "That approval did not go through. Nothing ran."}}
+        return {"ephemeral": {"channel": channel, "text": _not_approved(outcome)}}
     if action == "card_ask":
         asks = stored.get("asks") or []
         if not 0 <= index < len(asks):
@@ -100,10 +116,8 @@ async def act(msg: dict, identity: dict | None, *, today: str) -> dict:
             "type": "reply", "text": asks[index], "sender": sender, "group_id": channel,
             "channel_type": "channel", "timestamp": unique, "quoted_timestamp": card["summary_ts"],
             "reply_thread_ts": card["summary_ts"],
-            "quoted_text": summary_text(card_from_json(stored)), "quoted_from_bot": True,
+            "quoted_text": summary_text(card_from_json(stored)), "quoted_from_alfred": True,
             "finding_id": None, "images": [], "image_count": 0,
         })
         return {}
     return {}
-
-

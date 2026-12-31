@@ -126,7 +126,7 @@ class ReplyListener(Protocol):
           "quoted_timestamp": str | None,  # thread root / quoted message id
           "target_timestamp": str | None,  # reaction target id (reaction only)
           "quoted_text": str,       # text of the quoted/root message if available
-          "quoted_from_bot": bool,  # that message was posted by a bot (reply only)
+          "quoted_from_alfred": bool,  # this app posted that message (reply only)
           "finding_id": str | None, # parsed from `ref:<id>` if present
           "images": list[dict],      # model-ready images, empty until authorized
           "image_count": int,        # attached images observed by the listener

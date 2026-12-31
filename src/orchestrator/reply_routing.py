@@ -124,7 +124,7 @@ async def _addressed_to_alfred(msg: dict) -> bool:
     thread = msg.get("quoted_timestamp")
     if not thread:
         return False
-    if msg.get("quoted_from_bot") or _is_alfred_message(str(thread)):
+    if msg.get("quoted_from_alfred") or _is_alfred_message(str(thread)):
         return True
     return addressed(msg.get("quoted_text"))
 
@@ -484,8 +484,8 @@ async def _close_follow_up(msg: dict, answer: str, area: str | None, identity: d
     ids = _follow_up_ids(msg, answered.group(2))
     if not ids:
         return False
-    if msg.get("quoted_from_bot") is not True:
-        log.debug("reply: follow-up fast path skipped: the parent message is not a bot's")
+    if msg.get("quoted_from_alfred") is not True:
+        log.debug("reply: follow-up fast path skipped: the parent message is not Alfred's")
         return False
     from src.brain.followups.close import close_follow_up
     from src.db import get_follow_up
@@ -500,8 +500,19 @@ async def _close_follow_up(msg: dict, answer: str, area: str | None, identity: d
     closed = f"{first} closed"
     if rest:
         closed += f". Not touched: {', '.join(rest)}."
-    await send_fallback(area, msg.get("timestamp"), closed)
+    await send_fallback(area, _reply_ts(msg), closed)
     return True
+
+
+# Only the bare word is an answer to a finding. A longer text is a message to Alfred.
+_FINDING_KEYWORDS = {
+    "done": "done", "skip": "skip", "noted": "done", "not interested": "skip", "later": "skip",
+}
+
+
+def _reply_ts(msg: dict) -> str | None:
+    """The Slack message an answer goes under; a card or a reminder names its thread itself."""
+    return msg.get("reply_thread_ts") or msg.get("timestamp")
 
 
 async def on_reply(msg: dict) -> dict | None:
@@ -585,9 +596,14 @@ async def on_reply(msg: dict) -> dict | None:
             expected_origin_area=origin_area,
             enforce_origin_area=True,
         )
-        outcome = decision if moved else "already_resolved"
-        log.info("approval button: action %s → %s", action_id, outcome)
-        return {"outcome": outcome, "action_id": action_id}
+        if moved:
+            log.info("approval button: action %s → %s", action_id, decision)
+            return {"outcome": decision, "action_id": action_id}
+        # Still pending means that the queue refused it, for example without a delivered review.
+        status = str((queue.get(action_id) or {}).get("status") or "")
+        outcome = "refused" if status == "pending" else "already_resolved"
+        log.info("approval button: action %s → %s (%s)", action_id, outcome, status)
+        return {"outcome": outcome, "action_id": action_id, "status": status}
 
     if msg["type"] == "reaction":
         if identity.get("areas") != "*":
@@ -636,13 +652,14 @@ async def on_reply(msg: dict) -> dict | None:
         return None
 
     if msg["type"] == "reply":
+        reply_ts = _reply_ts(msg)
         text = msg.get("text", "").strip()
         if not text and not msg.get("image_count") and not callable(msg.get("_load_voice")):
             return None
 
         if msg.get("channel_type") == "im" and identity.get("is_owner") is not True:
             log.info("reply: direct message from non-owner %s refused", identity.get("name"))
-            await send_direct(msg.get("group_id"), msg.get("timestamp"), DIRECT_MESSAGE_POINTER)
+            await send_direct(msg.get("group_id"), reply_ts, DIRECT_MESSAGE_POINTER)
             return None
 
         chat_agent = chat_agent_for_channel(msg.get("group_id"))
@@ -688,7 +705,7 @@ async def on_reply(msg: dict) -> dict | None:
                 log.info("reply: agents are paused — fixed answer under an unregistered caller")
                 await send_fallback(
                     authorization_area,
-                    msg.get("timestamp"),
+                    reply_ts,
                     AGENTS_PAUSED_REPLY,
                 )
                 return None
@@ -699,7 +716,7 @@ async def on_reply(msg: dict) -> dict | None:
                 ctx.get("area"),
                 ctx.get("agent"),
             )
-            await send_direct(msg.get("group_id"), msg.get("timestamp"), THREAD_NOT_ANSWERABLE)
+            await send_direct(msg.get("group_id"), reply_ts, THREAD_NOT_ANSWERABLE)
             return None
 
         if not sender_allowed_for_area(identity, authorization_area):
@@ -721,16 +738,11 @@ async def on_reply(msg: dict) -> dict | None:
         text_lower = text.lower()
         if await _close_follow_up(msg, text_lower, authorization_area, identity):
             return None
-        simple_actions = {
-            "done": "done", "skip": "skip", "noted": "done",
-            "not interested": "skip", "later": "skip",
-        }
-        if finding_id and authorization_area:
-            for keyword, action in simple_actions.items():
-                if text_lower == keyword or text_lower.startswith(keyword + " "):
-                    mark_finding(get_db(), finding_id, action)
-                    log.info(f"reply: {action} on {finding_id} (fast path)")
-                    return None
+        action = _FINDING_KEYWORDS.get(text_lower.rstrip(".! "))
+        if action and finding_id and authorization_area:
+            mark_finding(get_db(), finding_id, action)
+            log.info(f"reply: {action} on {finding_id} (fast path)")
+            return None
 
         from src.orchestrator.config import agents_paused
 
@@ -738,7 +750,7 @@ async def on_reply(msg: dict) -> dict | None:
             log.info("reply: agents are paused — fixed answer, no dispatch")
             await send_fallback(
                 authorization_area,
-                msg.get("timestamp"),
+                reply_ts,
                 AGENTS_PAUSED_REPLY,
             )
             return None
@@ -751,7 +763,7 @@ async def on_reply(msg: dict) -> dict | None:
             except ClipOverLimit:
                 transcript, reply = None, VOICE_NOTE_OVER_LIMIT_REPLY
             if transcript is None and not text:
-                await send_fallback(authorization_area, msg.get("timestamp"), reply)
+                await send_fallback(authorization_area, reply_ts, reply)
                 return None
             if transcript is None:
                 heard = VOICE_NOTE_UNREAD_LINE
@@ -774,7 +786,7 @@ async def on_reply(msg: dict) -> dict | None:
         if not text and not msg.get("images"):
             await send_fallback(
                 authorization_area,
-                msg.get("timestamp"),
+                reply_ts,
                 "I couldn't read that image. Please resend it as a JPEG, PNG, GIF, or WebP.",
             )
             return None
@@ -828,7 +840,7 @@ async def route_reply_to_area_agent(text: str, msg: dict, ctx: dict, identity: d
 
     agent = ctx.get("agent")
     area = ctx.get("area")
-    reply_ts = msg.get("reply_thread_ts") or msg.get("timestamp")
+    reply_ts = _reply_ts(msg)
     channel_id = msg.get("group_id")
 
     chat_agent = chat_agent_for_channel(channel_id)
@@ -995,16 +1007,22 @@ When the message implies a world-effect change — calendar, contacts, a draft
 to send, anything touching other people or external systems — turn it into a
 concrete proposal: name what changes, from → to, and where. If something
 "moved / rescheduled / changed", first FIND it (e.g. `calendar_list_events`
-to get the event_url), then propose the update. Surface it via
-`propose_action` (or a typed wrapper like `update_calendar_event` /
-`create_calendar_event`) with `risk="confirm"` so it lands as ✅/❌ in Slack.
+to get the event_url), then propose the update via `propose_action` or a typed
+wrapper such as `update_calendar_event`.
+
+A calendar event with only the owner on it, a reminder or a task runs at once:
+there is no card and no tap, whatever `risk` you pass. Call the tool for one of
+these only when the message names the change and you found the one event or
+reminder it means. If you had to guess the event, the day or the time, ask in
+your reply first and change nothing.
+
+Everything else, such as contacts, drafts, mail, vault files and events with
+other people, waits for a tap: pass `risk="confirm"` so it lands as ✅/❌ in Slack.
 Then call `reply_to_message` with the exact returned id in
 `proposal_action_ids`; mentioning an id only in prose does not attach approval
 controls. The notifier will render a card only for a pending proposal whose
 origin area and approval audience both match this reply's authenticated area.
-This holds even when the user's own message names the change — confirm the
-concrete action before executing. Their instruction tells you WHAT; the ✅
-tap is still how it goes live.
+For these a tap is needed even when the user's own message names the change.
 
 Write for a phone. Open with one short sentence that answers. Put separate
 things on their own `- ` bullet lines, a few words each. Keep any paragraph to

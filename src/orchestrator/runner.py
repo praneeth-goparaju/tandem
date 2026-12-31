@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from src.brain.runtime.spec import RuntimeContext
 from src.db import get_db
@@ -112,6 +112,11 @@ def _runtime_context(mode: str, run_config: dict) -> RuntimeContext:
     }
 
 
+def _stored(local: datetime) -> str:
+    """A local time as `agent_runs` stores it, in UTC."""
+    return local.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def _check_cost_anomaly(
     mode: str, results: list[AgentRunResult], cycle_start: datetime
 ) -> None:
@@ -131,7 +136,7 @@ def _check_cost_anomaly(
         if cycle_cost <= 0:
             return
 
-        cutoff = cycle_start.strftime("%Y-%m-%dT%H:%M:%S")
+        cutoff = _stored(cycle_start)
         prior = conn.execute(
             "SELECT strftime('%Y-%m-%dT%H', started_at) AS bucket, SUM(cost_usd) "
             "FROM agent_runs WHERE cost_usd > 0 AND started_at < ? "
@@ -157,7 +162,9 @@ def _check_cost_anomaly(
 def _log_daily_rollup() -> None:
     try:
         from src.db import get_db
-        today = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
         conn = get_db()
         rows = conn.execute(
             "SELECT agent, COUNT(*) AS runs, "
@@ -166,9 +173,9 @@ def _log_daily_rollup() -> None:
             "  COALESCE(SUM(output_tokens),0) AS out_t, "
             "  COALESCE(SUM(cache_read_tokens),0) AS cache_t "
             "FROM agent_runs "
-            "WHERE substr(started_at,1,10) = ? "
+            "WHERE started_at >= ? AND started_at < ? "
             "GROUP BY agent ORDER BY cost DESC",
-            (today,),
+            (_stored(midnight), _stored(midnight + timedelta(days=1))),
         ).fetchall()
         if not rows:
             return

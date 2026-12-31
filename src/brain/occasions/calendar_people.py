@@ -3,8 +3,10 @@ from __future__ import annotations
 import logging
 import re
 from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from src.brain.occasions import store
+from src.orchestrator import config
 
 _log = logging.getLogger(__name__)
 
@@ -39,8 +41,9 @@ def _fetch_events(d_from: date, d_to: date) -> list[dict]:
         _log.warning("calendar fetch failed: %s: %s", type(e).__name__, e)
         return []
 
-    start = datetime.combine(d_from, time.min, tzinfo=UTC)
-    end = datetime.combine(d_to, time.min, tzinfo=UTC)
+    zone = ZoneInfo(config.TIMEZONE)
+    start = datetime.combine(d_from, time.min, tzinfo=zone).astimezone(UTC)
+    end = datetime.combine(d_to, time.min, tzinfo=zone).astimezone(UTC)
     out: list[dict] = []
     for cal in cals:
         try:
@@ -85,7 +88,7 @@ def match_people_in_events(events: list[dict], people) -> list[dict]:
 
 
 def meetings(scope: str = "today") -> list[dict]:
-    today = datetime.now(UTC).date()
+    today = store.local_date()
     d = {"tomorrow": today + timedelta(days=1), "yesterday": today - timedelta(days=1)}.get(scope, today)
     events = _fetch_events(d, d + timedelta(days=1))
     return match_people_in_events(events, store.load_people().people)

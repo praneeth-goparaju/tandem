@@ -13,6 +13,7 @@ from src.brain.doctor import checks as _checks  # noqa: F401  (registers the che
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONNECTOR_ONLY = {
+    "check_backup_freshness",
     "check_private_configuration_permissions",
     "check_connector_config",
     "check_connector_sign_in",

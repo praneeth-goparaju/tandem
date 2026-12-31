@@ -177,6 +177,8 @@ def test_the_first_run_reads_fourteen_days_back_and_returns_the_counts(tmp_path)
         "expired": 0,
         "slack_errors": 0,
         "slack_unfinished": 0,
+        "left_over": 0,
+        "too_old": 0,
     }
     assert ("C0SHARED1", slack_ts(NOW - timedelta(days=28))) in client.calls
     assert state(user_dir) == {
@@ -580,3 +582,70 @@ def test_main_logs_a_failure_and_returns_1_without_recording_an_event(
         assert collector.main() == 1
     assert "disk full" in caplog.text
     assert isolated_db.get_db().execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+
+
+def _long_night(projects: Path, count: int) -> None:
+    folder = projects / "-home-user-notes"
+    folder.mkdir(parents=True)
+    lines = [
+        json.dumps({
+            "type": "user", "sessionId": "s1", "uuid": f"u{number}", "cwd": "/home/user/notes",
+            "timestamp": (NOW - timedelta(minutes=count - number)).isoformat(),
+            "message": {"role": "user", "content": f"message {number:03d} " + "word " * 380},
+        })
+        for number in range(count)
+    ]
+    (folder / "s1.jsonl").write_text("\n".join(lines) + "\n")
+
+
+def _digest(user_dir: Path, day: date) -> str:
+    return (user_dir / "followups" / f"digest-{day.isoformat()}.md").read_text()
+
+
+def test_what_did_not_fit_comes_in_the_next_digest(tmp_path):
+    projects = tmp_path / "projects"
+    _long_night(projects, 250)
+    user_dir = make_user(tmp_path, slack=False)
+
+    first = run(user_dir, projects=projects)
+    said = _digest(user_dir, NOW.date())
+    assert first["claude_code"] == 250 and first["left_over"] > 0
+    assert said.startswith(f"{first['left_over']} older entries did not fit")
+    assert "message 249" in said and "message 000" not in said
+    promote_cursor(user_dir)
+
+    found = {number for number in range(250) if f"message {number:03d}" in said}
+    tomorrow = NOW
+    for _ in range(3):
+        tomorrow += timedelta(days=1)
+        again = run(user_dir, projects=projects, now=tomorrow)
+        promote_cursor(user_dir)
+        found |= {n for n in range(250) if f"message {n:03d}" in _digest(user_dir, tomorrow.date())}
+    assert found == set(range(250))
+    assert again["left_over"] == 0
+
+
+def test_left_over_entries_are_kept_when_a_run_did_not_finish(tmp_path):
+    projects = tmp_path / "projects"
+    _long_night(projects, 250)
+    user_dir = make_user(tmp_path, slack=False)
+
+    left = run(user_dir, projects=projects)["left_over"]
+    # Nothing read the digest, so the same entries are collected again, once each.
+    assert run(user_dir, projects=projects)["left_over"] == left
+
+
+def test_left_over_entries_are_stored_without_secrets_and_not_for_ever(tmp_path):
+    projects = tmp_path / "projects"
+    _long_night(projects, 250)
+    path = next(projects.rglob("*.jsonl"))
+    path.write_text(path.read_text().replace("message 000 ", "message 000 password: hunter2\\n", 1))
+    user_dir = make_user(tmp_path, slack=False)
+
+    run(user_dir, projects=projects)
+    state = (user_dir / "followups" / "state.json").read_text()
+    assert "message 000" in state and "hunter2" not in state
+    promote_cursor(user_dir)
+
+    later = run(user_dir, projects=projects, now=NOW + timedelta(days=20))
+    assert later["left_over"] == 0 and later["bytes"] == 0

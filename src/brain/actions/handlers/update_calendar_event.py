@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 from datetime import UTC, datetime, time
 from datetime import date as _date
@@ -15,6 +16,7 @@ from src.brain.actions.alarms import (
     configured_timezone,
     validate_alarm_minutes,
 )
+from src.brain.actions.event_times import change_times, vevent_repeats
 from src.brain.actions.handlers.create_calendar_event import _parse_dt, add_alert
 from src.brain.actions.outcomes import ambiguous_failure, failure_from_exception
 from src.brain.mcp.tools._icloud import assert_icloud_host
@@ -36,19 +38,11 @@ def _coerce(s: str, existing) -> Any:
 def _apply_patch(vev, payload: dict[str, Any]) -> None:
     if "summary" in payload:
         _set_or_add(vev, "summary", payload["summary"])
-    if "start" in payload:
+    if "start" in payload or "end" in payload:
         old_start = vev.dtstart.value
-        new_start = _coerce(payload["start"], old_start)
-        if (
-            isinstance(old_start, _date)
-            and not isinstance(old_start, datetime)
-            and isinstance(new_start, _date)
-            and not isinstance(new_start, datetime)
-        ):
-            _move_all_day_absolute_alarms(vev, old_start, new_start)
-        vev.dtstart.value = new_start
-    if "end" in payload:
-        vev.dtend.value = _coerce(payload["end"], vev.dtend.value)
+        change_times(vev, payload.get("start"), payload.get("end"), _coerce)
+        if not isinstance(old_start, datetime):
+            _move_all_day_absolute_alarms(vev, old_start, vev.dtstart.value)
     if "location" in payload:
         _set_or_add(vev, "location", payload["location"])
     if "description" in payload:
@@ -123,11 +117,20 @@ def _event_at(client, url: str):
     so an Event without a parent fails with "'NoneType' object has no attribute 'url'".
     """
     from caldav import Calendar, Event
+    from caldav.lib.url import URL
 
     # caldav's dynamic exports are typed as object rather than as classes.
     calendar_cls, event_cls = cast(Any, Calendar), cast(Any, Event)
     calendar_url = url.rsplit("/", 1)[0] + "/"
-    return event_cls(client=client, url=url, parent=calendar_cls(client=client, url=calendar_url))
+    # iCloud serves events from a numbered host (p129-caldav.icloud.com), not from
+    # the address the client signs in at. caldav 3.7 refuses to build an object
+    # whose host differs from its client's, so give the objects a client that is
+    # rooted at the event's own host. It shares the session, so the sign-in and
+    # the checks that keep every request on iCloud stay the same.
+    parts = urlsplit(url)
+    scoped = copy.copy(client)
+    scoped.url = URL.objectify(f"{parts.scheme}://{parts.netloc}")
+    return event_cls(client=scoped, url=url, parent=calendar_cls(client=scoped, url=calendar_url))
 
 
 def _client(apple_id: str | None) -> Any:
@@ -212,13 +215,26 @@ def _execute_sync(payload: dict[str, Any], apple_id: str | None = None) -> dict[
         if not hasattr(cal, "vevent") or len(cal.vevent_list) > 1:
             return {
                 "ok": False,
-                "result": "recurring event with overrides; not yet supported",
+                "result": (
+                    "some occurrences of this repeating event were changed on their own, "
+                    "so it can only be changed in the Calendar app"
+                ),
             }
         vev = cal.vevent
         try:
             _apply_patch(vev, payload)
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "result": f"patch failed: {e}"}
+        if vevent_repeats(vev) and payload.get("whole_series") is not True:
+            return {
+                "ok": False,
+                "repeats": True,
+                "result": (
+                    "this event repeats, so the change would be for every occurrence, not only "
+                    "one. Ask first, then send it again with whole_series set to true. One "
+                    "occurrence alone can only be changed in the Calendar app"
+                ),
+            }
 
         ev.data = cal.serialize()
         try:
@@ -241,5 +257,9 @@ def _execute_sync(payload: dict[str, Any], apple_id: str | None = None) -> dict[
 
 
 async def execute(payload: dict[str, Any], *, apple_id: str | None = None) -> dict[str, Any]:
-    """Update the event; ``apple_id`` picks an iCloud account other than the environment's."""
+    """Update the event; ``apple_id`` picks an iCloud account other than the environment's.
+
+    A repeating event is changed only with ``whole_series`` set to True. Without it
+    the outcome has ``repeats`` set and nothing is saved.
+    """
     return await asyncio.to_thread(_execute_sync, payload, apple_id)

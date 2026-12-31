@@ -73,20 +73,21 @@ _FETCHER_RE = re.compile(
 _JSON_PARSE_RE = re.compile(r'JSON\.parse\("(.*)"\)', re.DOTALL)
 
 
+_ESTATE_TYPES = {"house": "House", "apartment": "Apartment"}
+
+
 def _build_url(criteria: SearchCriteria) -> str:
     key = criteria.area.strip().lower()
-    geo_id = GEO_IDS.get(key, "")
-    estate_types = "House" if criteria.property_type == "house" else "House,Apartment"
+    geo_id = GEO_IDS.get(key)
+    if not geo_id:
+        raise RuntimeError(f"no immowelt_geo_ids entry for {key!r} in the housing_corridor configuration")
+    estate_types = _ESTATE_TYPES.get(criteria.property_type, "House,Apartment")
     parts = [
         "distributionTypes=Buy",
         f"estateTypes={estate_types}",
         f"radius={DEFAULT_RADIUS_KM}",
+        f"locations={geo_id}",
     ]
-    if geo_id:
-        parts.append(f"locations={geo_id}")
-    else:
-        parts.append(f"searchQuery={key}")
-        log.warning(f"immowelt: no geo_id for {key!r}; SERP may be empty")
     if criteria.max_price:
         parts.append(f"priceMax={criteria.max_price}")
     if criteria.min_rooms:
@@ -97,49 +98,21 @@ def _build_url(criteria: SearchCriteria) -> str:
 
 
 def _extract_classifieds(html: str) -> dict[str, dict]:
+    """The listings by id. Empty only when the page itself says so with an empty `classifiedsData`."""
     m = _FETCHER_RE.search(html)
     if not m:
-        log.warning("immowelt: __UFRN_FETCHER__ not found — page layout may have changed")
-        return {}
-    body = m.group(1)
-
-    js = _JSON_PARSE_RE.search(body)
+        raise _common.layout_error("no __UFRN_FETCHER__ script (a changed page, or a bot check)")
+    js = _JSON_PARSE_RE.search(m.group(1))
     if not js:
-        log.warning("immowelt: JSON.parse(...) wrapper not found inside __UFRN_FETCHER__")
-        return {}
-
+        raise _common.layout_error("no JSON.parse(...) in __UFRN_FETCHER__")
     try:
         # Two levels of unescape: first the JS string, then the JSON it contained.
-        unescaped = json.loads('"' + js.group(1) + '"')
-        outer = json.loads(unescaped)
-    except (json.JSONDecodeError, ValueError) as e:
-        log.warning(f"immowelt: failed to parse fetcher JSON: {e}")
-        return {}
-
-    blob = (outer.get("data") or {}).get("classified-serp-init-data")
-    if not blob:
-        log.info("immowelt: no classified-serp-init-data — likely no geo_id match")
-        return {}
-
-    try:
-        decoded = lzstring.LZString().decompressFromBase64(blob)
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"immowelt: lz-string decompression failed: {e}")
-        return {}
-    if not decoded:
-        log.warning("immowelt: lz-string decompression returned empty")
-        return {}
-
-    try:
-        payload = json.loads(decoded)
-    except json.JSONDecodeError as e:
-        log.warning(f"immowelt: decoded payload is not valid JSON: {e}")
-        return {}
-
-    cdata = (payload.get("pageProps") or {}).get("classifiedsData") or {}
+        blob = json.loads(json.loads('"' + js.group(1) + '"'))["data"]["classified-serp-init-data"]
+        cdata = json.loads(lzstring.LZString().decompressFromBase64(blob))["pageProps"]["classifiedsData"]
+    except Exception as e:
+        raise _common.layout_error(f"the search data cannot be read ({type(e).__name__})") from e
     if not isinstance(cdata, dict):
-        log.warning("immowelt: classifiedsData is not a dict")
-        return {}
+        raise _common.layout_error("classifiedsData is not a dict")
     return cdata
 
 
@@ -221,12 +194,16 @@ async def search(criteria: SearchCriteria) -> list[Listing]:
 
     cdata = _extract_classifieds(html)
     out: list[Listing] = []
+    readable = 0
     for cid, classified in cdata.items():
         try:
             lst = _parse_classified(cid, classified)
         except Exception as e:  # noqa: BLE001
             log.debug(f"immowelt: skipping {cid}: {e}")
             continue
+        readable += 1
         if lst and criteria.matches(lst):
             out.append(lst)
+    if cdata and not readable:
+        raise _common.layout_error(f"none of the {len(cdata)} listings can be read")
     return out

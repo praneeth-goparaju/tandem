@@ -4,6 +4,7 @@ import base64
 import contextlib
 import imaplib
 import re
+import ssl
 import subprocess
 from collections.abc import Generator, Iterator
 from typing import Any, cast
@@ -219,6 +220,17 @@ def caldav_client(apple_id: str | None = None):
     return client
 
 
+def open_imap(host: str, port: int, *, timeout: float = NETWORK_TIMEOUT) -> imaplib.IMAP4_SSL:
+    """Connect to a mail server and check its certificate and host name.
+
+    ``IMAP4_SSL`` checks neither unless it is given a context, and the next thing
+    sent over this connection is the password.
+    """
+    return imaplib.IMAP4_SSL(
+        host, port, timeout=timeout, ssl_context=ssl.create_default_context()
+    )
+
+
 @contextlib.contextmanager
 def imap_session(
     apple_id: str | None = None, imap_user: str | None = None
@@ -232,17 +244,13 @@ def imap_session(
     given, that account signs in as ``imap_user`` or else as ``apple_id``,
     never with the environment's values.
     """
-    import ssl
-
     if apple_id is not None:
         apple_id, app_pw = require_creds(apple_id)
         imap_user = imap_user or apple_id
     else:
         apple_id, app_pw = require_creds()
         imap_user = ICLOUD_IMAP_USER or apple_id
-    client = imaplib.IMAP4_SSL(
-        ICLOUD_IMAP_HOST, ICLOUD_IMAP_PORT, timeout=NETWORK_TIMEOUT
-    )
+    client = open_imap(ICLOUD_IMAP_HOST, ICLOUD_IMAP_PORT)
     try:
         client.login(imap_user, app_pw)
         yield client

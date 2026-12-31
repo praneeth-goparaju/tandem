@@ -191,7 +191,7 @@ def serve_lines(
             continue
         try:
             message = json.loads(raw_line)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
             _write(writer, _error_response(None, -32700, "parse error"))
             continue
         response = server.handle(message)
@@ -200,7 +200,8 @@ def serve_lines(
 
 
 def _write(writer: BinaryIO, message: Mapping[str, Any]) -> None:
-    payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    # Escaped, because text from a mail can hold half a character that UTF-8 cannot carry.
+    payload = json.dumps(message, separators=(",", ":")).encode("ascii")
     writer.write(payload + b"\n")
     writer.flush()
 

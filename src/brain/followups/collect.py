@@ -17,8 +17,10 @@ from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetry
 from slack_sdk.web.async_client import AsyncWebClient
 
 from src.brain.followups.digest import (
+    entry_to_keep,
+    fit_digest,
+    kept_entries,
     load_state,
-    render_digest,
     save_state,
     write_digest,
     write_index,
@@ -105,25 +107,38 @@ async def collect(
         budget=SlackBudget(replies_left=_THREAD_READS, deadline=deadline, clock=clock),
     )
 
-    entries = [*transcripts, *slack]
-    text = render_digest(entries)
+    waiting, too_old = kept_entries(
+        committed.get("left_over"), since=now - timedelta(days=_HISTORY_WINDOW_DAYS)
+    )
+    if too_old:
+        log.warning("%d entries never fitted into a digest and are now too old", too_old)
+    entries = list({entry.ref: entry for entry in [*waiting, *transcripts, *slack]}.values())
+    text, left_over = fit_digest(entries)
+    if left_over:
+        text = (
+            f"{len(left_over)} older entries did not fit here and come in the next digest.\n\n{text}"
+        )
     write_digest(folder, text, today=now.date())
     write_index(
         folder,
         {entry.ref: {"source": entry.source, "place": entry.place} for entry in entries},
         today=now.date(),
     )
-    pending = {
+    pending: dict[str, Any] = {
         "slack": {
             channel: _saved_cursor(read) for channel, read in sorted({**starts, **reached}.items())
         },
         "transcripts": now.isoformat(),
     }
+    if left_over:
+        pending["left_over"] = [entry_to_keep(entry) for entry in left_over]
     save_state(folder, {"committed": committed, "pending": pending})
     return {
         "slack": len(slack),
         "claude_code": len(transcripts),
         "bytes": len(text.encode("utf-8")),
+        "left_over": len(left_over),
+        "too_old": too_old,
         "expired": expire_follow_ups(_EXPIRE_AFTER_DAYS, now=now),
         "slack_errors": failed,
         "slack_unfinished": unfinished,

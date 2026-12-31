@@ -101,7 +101,7 @@ def test_a_keyword_after_an_underscore_starts_an_assignment():
 
 
 def test_a_keyword_inside_a_longer_word_does_not_start_an_assignment():
-    assert scrub_secrets("mytoken=abc") == "mytoken=abc"
+    assert scrub_secrets("tokens=12 passwordless=yes") == "tokens=12 passwordless=yes"
 
 
 LEAKS = {
@@ -166,3 +166,47 @@ def test_urls_and_words_that_carry_no_credential_are_left_alone(text):
 @pytest.mark.parametrize("secret", ["sk_live_4eC39HqLyjWDarjtT1zdp7dc", "GOCSPX-abcDEF123_ghi-JKL456"])
 def test_stripe_and_google_client_secrets_are_redacted(secret):
     assert scrub_secrets(f"key {secret} here") == "key [redacted] here"
+
+
+MORE_SECRETS = {
+    "German password": "Passwort: hunter2",
+    "German password, other word": "Kennwort: hunter2",
+    "bare bearer": assembled("Bearer ", "A1b2" * 4),
+    "gitlab token": assembled("glpat-", "A1b2" * 5),
+    "stripe test key": assembled("sk_test_", "A1b2" * 6),
+    "stripe restricted key": assembled("rk_live_", "A1b2" * 6),
+    "google access token": assembled("ya29.", "A1b2" * 6),
+    "google refresh token": assembled("1//", "0gA1b2" * 6),
+    "long run with dashes": "A1b2-c3D4_" * 4,
+}
+
+
+@pytest.mark.parametrize("secret", MORE_SECRETS.values(), ids=MORE_SECRETS.keys())
+def test_common_tokens_and_german_passwords_are_replaced(secret):
+    said = scrub_secrets(f"before {secret}")
+    assert said == "before [redacted]"
+
+
+@pytest.mark.parametrize("text", ["PGPASSWORD=hunter2 psql", "mytoken = hunter2 psql"])
+def test_a_keyword_at_the_end_of_a_longer_name_is_an_assignment_too(text):
+    said = scrub_secrets(text)
+    assert "hunter2" not in said and said.endswith("[redacted] psql")
+
+
+def test_a_passphrase_of_several_words_is_replaced_to_the_end_of_the_line():
+    said = scrub_secrets("Passwort: correct horse battery staple\nnext line")
+    assert said == "[redacted]\nnext line"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the well-known-state-of-the-art-and-very-long-hyphenated-word stays",
+        "see docs/2026-10-14-how-the-follow-up-collector-reads-the-transcripts.md",
+        "Passwortmanager und Kennwortregeln bleiben lesbar",
+        "a bearer of good news",
+        "id 01234567-89ab-cdef-0123-456789abcdef",
+    ],
+)
+def test_ordinary_text_stays(text):
+    assert scrub_secrets(text) == text

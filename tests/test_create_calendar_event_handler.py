@@ -21,9 +21,10 @@ def test_parse_dt_z_suffix_becomes_utc() -> None:
     assert dt.utcoffset() == timedelta(0)
 
 
-def test_parse_dt_naive_assumed_utc() -> None:
+def test_a_time_without_an_offset_is_the_owners_local_time() -> None:
     dt = _parse_dt("2026-05-12T14:00:00", all_day=False)
     assert isinstance(dt, datetime)
+    assert dt == datetime(2026, 5, 12, 12, 0, tzinfo=UTC)
     assert dt.utcoffset() == timedelta(0)
 
 

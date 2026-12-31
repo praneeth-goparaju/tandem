@@ -27,6 +27,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0  # the secret scan reads every commit
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -42,13 +44,11 @@ jobs:
       - name: Secret scan
         run: |
           pre-commit run detect-private-key --all-files
-          pre-commit run gitleaks --all-files
+          pre-commit run gitleaks-history --hook-stage manual --all-files
+          bash tools/check_secret_scan.sh
 
       - name: Personal values scan
         run: python3 tools/check_pii.py --tree
-
-      - name: Dependency audit (pip-audit)
-        run: pip-audit --skip-editable
 
       - name: Ruff check
         run: ruff check .
@@ -68,6 +68,15 @@ jobs:
         env:
           BRAIN_DOCTOR_SKIP_RUNTIME: "1"
         run: python -m src.cli doctor --strict
+
+      - name: Dependency audit (pip-audit)
+        # Last, and also after a failure: a new weakness in a dependency must not hide the
+        # results above. Keep the exceptions the same as in `make audit`.
+        # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): Pillow's ImageMath can crash on a crafted
+        # image. Nothing here uses ImageMath, and 13.0.0 is the newest Pillow. Remove this
+        # exception when a fixed Pillow is released; look again by 2027-01-31.
+        if: ${{ !cancelled() }}
+        run: pip-audit --skip-editable --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
   clean-clone-smoke:
     name: Minimal clean-clone smoke

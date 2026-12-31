@@ -211,3 +211,37 @@ def test_internal_failures_are_not_returned_to_client() -> None:
 
     assert response["error"] == {"code": -32603, "message": "internal server error"}
     assert "private path" in logs[0]
+
+
+def _answers(*lines: bytes, service=None) -> list[dict]:
+    server = _server() if service is None else JsonRpcServer(
+        service, server_name="brain-tools", server_version="test", log=lambda _message: None,
+    )
+    output = io.BytesIO()
+    serve_lines(io.BytesIO(b"\n".join([*lines, b""])), output, server, max_request_bytes=1024 * 1024)
+    return [json.loads(line) for line in output.getvalue().splitlines()]
+
+
+PING = b'{"jsonrpc":"2.0","id":"last","method":"ping"}'
+
+
+def test_text_with_half_a_character_does_not_end_the_gateway() -> None:
+    """A mail can hold an unpaired surrogate, which cannot be written as UTF-8."""
+    class MailService(FakeService):
+        def call_tool(self, name, arguments):
+            return {"content": [{"type": "text", "text": "Hello \ud83d"}]}
+
+    call = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mail_get_message"}}'
+    unknown = b'{"jsonrpc":"2.0","id":2,"method":"\\ud83d"}'
+    read, refused, ping = _answers(call, unknown, PING, service=MailService())
+    assert read["result"]["content"][0]["text"].startswith("Hello ")
+    assert refused["error"]["code"] == -32601
+    assert ping["id"] == "last"
+
+
+def test_a_message_that_cannot_be_read_does_not_end_the_gateway() -> None:
+    nested = b"[" * 200_000
+    long_number = b'{"jsonrpc":"2.0","id":' + b"1" * 5000 + b"}"
+    *refused, ping = _answers(nested, long_number, b"\xff\xfe", PING)
+    assert [answer["error"]["code"] for answer in refused] == [-32700] * 3
+    assert ping["id"] == "last"

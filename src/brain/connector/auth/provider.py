@@ -21,12 +21,15 @@ code for the sign-in page (``login.py``).
   its person.
 - Codes last 10 minutes and work once. Access tokens last 1 hour and refresh
   tokens 30 days. Using a refresh token replaces both tokens of its sign-in.
-  Revoking a token revokes both tokens of its sign-in.
+  Revoking a token revokes both tokens of its sign-in. A refresh token that
+  was already used and is presented again, more than 10 seconds after its
+  use, cancels every token of its sign-in, because somebody holds a copy.
 - What strangers can store is bounded: a client's stored registration is at
   most 8 KiB with each redirect address once, and the store keeps at most 100
   registrations that have no pending sign-in, code or token; a pending sign-in
   keeps a 43-character PKCE challenge, a ``state`` of at most 1 KiB and each
-  scope once.
+  scope once, and the store keeps the newest 5 of each client and the newest
+  200 of all.
 - Each person's password is kept as an argon2 hash and their one-time code
   secret as text, both in ``auth.db``. The sign-in page checks the password
   and code of the person the address belongs to. A code is checked only after
@@ -35,6 +38,7 @@ code for the sign-in page (``login.py``).
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 from dataclasses import dataclass
@@ -67,6 +71,8 @@ from src.brain.connector.auth.store import (
 )
 from src.brain.connector.config import ConnectorConfig
 from src.brain.connector.people import DEFAULT_PERSON_KEY, DEFAULT_PERSON_NAME
+
+_logger = logging.getLogger(__name__)
 
 Access = Literal["full", "limited"]
 _ACCESSES: tuple[Access, ...] = ("full", "limited")
@@ -244,11 +250,21 @@ class VaultOAuthProvider(
         self._store.add_tokens(client.client_id, scopes, resource, access, refresh, row.person)
         return _token(access, refresh, scopes)
 
+    def _cancel_if_reused(self, refresh_token: str) -> None:
+        """Cancel the sign-in of a refresh token that was already swapped for a new one."""
+        if self._store.cancel_if_reused(refresh_token):
+            _logger.warning(
+                "a refresh token was presented a second time; its sign-in was cancelled"
+            )
+
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
         row = self._store.get_token(refresh_token, "refresh")
-        if row is None or row.client_id != client.client_id:
+        if row is None:
+            self._cancel_if_reused(refresh_token)
+            return None
+        if row.client_id != client.client_id:
             return None
         if not self._owned(row.resource, row.person):
             return None
@@ -272,6 +288,7 @@ class VaultOAuthProvider(
         if not self._store.rotate_refresh(
             refresh_token.token, client.client_id, scopes, access, refresh
         ):
+            self._cancel_if_reused(refresh_token.token)
             raise TokenError("invalid_grant", "refresh token is not valid")
         return _token(access, refresh, scopes)
 

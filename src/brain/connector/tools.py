@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import posixpath
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
@@ -64,6 +65,39 @@ class ToolEnv:
     zone: ZoneInfo = field(default_factory=lambda: ZoneInfo(system_timezone()))
     layout: VaultLayout = DEFAULT_LAYOUT
     person_names: Mapping[str, str] = field(default_factory=dict)
+    layouts: Mapping[str, VaultLayout] = field(default_factory=dict)  # by person key
+    protected: tuple[str, ...] = ()  # the settings' protected_paths: read, never written
+
+
+def no_write_paths(env: ToolEnv) -> tuple[str, ...]:
+    """The paths no chat may write: every layout's owner-only paths and the settings' own."""
+    layouts = (env.layout, *env.layouts.values())
+    return (*(path for layout in layouts for path in owner_only_paths(layout)), *env.protected)
+
+
+def _parts(path: str) -> list[str]:
+    clean = posixpath.normpath(unicodedata.normalize("NFC", path)).casefold()
+    return [part for part in clean.split("/") if part != "."]
+
+
+def _day_owner(env: ToolEnv, rel: str) -> str | None:
+    """The key of the person whose daily notes folder holds ``rel``, or None.
+
+    One person's folder can be inside another's, so the longest folder counts.
+    """
+    parts = _parts(rel)
+    held = [
+        (len(folder), key)
+        for key, layout in env.layouts.items()
+        if parts[: len(folder := _parts(layout.daily_notes_dir))] == folder
+    ]
+    return max(held)[1] if held else None
+
+
+def _others_day(env: ToolEnv, call: Call, rel: str) -> str | None:
+    """The key of the other person whose daily notes ``rel`` is in, or None."""
+    owner = _day_owner(env, rel)
+    return None if owner is None or owner == call.person else owner
 
 
 @dataclass(frozen=True)
@@ -124,6 +158,11 @@ def visible(text: str) -> str:
 
 
 def _note(result: ReadResult, first: str) -> str:
+    if result.changed_again:
+        first += (
+            "\nThe note was changed again right after this write, by Obsidian, a plugin or "
+            "iCloud. Below is what it holds now. Write again only what is missing there."
+        )
     return f"{first}\npath: {result.path}\nhash: {result.hash}\nlines: {result.total_lines}\n\n{result.text}"
 
 
@@ -144,7 +183,11 @@ def _held(rel: str, old: str, new: str, result: EditResult, name: str) -> str:
         f"Old passage:\n{visible(old)}\n"
         f"New passage:\n{visible(new)}\n"
         f"held_id: {result.held_id}\n"
-        "Call vault_edit_confirm with this id to run it."
+        "Call vault_edit_confirm with this id to run it.\n"
+        f"Before that, ask {name} with a question card (Approve / Skip) that shows the note, the "
+        "old text and the new text, and confirm only after Approve. If no question card is "
+        "available, ask in plain text. In a scheduled run with nobody there, list this held edit "
+        "and its held_id in today's daily note and do not confirm it."
     )
 
 
@@ -179,26 +222,81 @@ async def _vault_search(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
     field_name, field_value = _text_arg(args, "field_name"), _text_arg(args, "field_value")
     if bool(field_name) != bool(field_value):
         raise ValueError("give field_name and field_value together")
-    matches = await asyncio.to_thread(
-        read.search,
-        env.vault,
-        _text_arg(args, "query"),
-        _text_arg(args, "folder") or None,
-        (field_name, field_value) if field_name else None,
-        int(args.get("limit", 50)),
-    )
-    if not matches:
-        return "No matches."
-    return "\n".join(f"{m.path}:{m.line}: {m.text}" for m in matches)
+    folder = _text_arg(args, "folder")
+    named = _others_day(env, call, folder) if folder else None
+
+    def leave_out(rel: str) -> str | None:
+        owner = _others_day(env, call, rel)
+        return None if owner == named else owner
+
+    try:
+        result = await asyncio.to_thread(
+            read.search,
+            env.vault,
+            _text_arg(args, "query"),
+            folder or None,
+            (field_name, field_value) if field_name else None,
+            int(args.get("limit", 50)),
+            leave_out,
+        )
+    except read.NoSuchFolder:
+        return f"No such folder: {folder}"
+    unread = []
+    if result.not_read:
+        notes = "1 note" if result.not_read == 1 else f"{result.not_read} notes"
+        unread = [
+            f"{notes} could not be searched: not downloaded from iCloud or not readable."
+        ]
+    not_searched = [
+        f"{env.person_names.get(key, key)}'s daily notes were not searched. "
+        f"Give {env.layouts[key].daily_notes_dir!r} as the folder to search them."
+        for key in result.left_out
+    ]
+    if not result.matches:
+        return "\n".join(["No matches.", *unread, *not_searched])
+    shown, left_out = len(result.matches), result.total - len(result.matches)
+    first = f"All {shown} hits shown."
+    if left_out:
+        first = (
+            f"Showing {shown} of {result.total} hits, newest notes first. "
+            f"{left_out} hits not shown, from these notes or older ones."
+        )
+    hits = [f"{m.path}:{m.line}: {m.text}" for m in result.matches]
+    return "\n".join([first, *unread, *hits, *not_searched])
+
+
+def _cut_notice(result: ReadResult) -> str:
+    """Say where a long read was cut and how to read on."""
+    if result.cut_after is None:
+        return ""
+    limit = f"{read.MAX_READ_CHARS:,}"
+    if result.cut_in_line:
+        notice = (
+            f" CUT: line {result.cut_after} is longer than the limit of {limit} characters, "
+            "so only its beginning is shown."
+        )
+    else:
+        notice = (
+            f" CUT: the text is longer than the limit of {limit} characters, so it stops "
+            f"after line {result.cut_after} of {result.total_lines}."
+        )
+    if result.cut_after < result.total_lines:
+        notice += f" Call vault_read with start={result.cut_after + 1} to read on."
+    return notice + " The hash is still the hash of the whole note."
 
 
 async def _vault_read(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
     start, end = args.get("start"), args.get("end")
-    result = await asyncio.to_thread(read.read_note, env.vault, args["path"], start, end)
+    result = await asyncio.to_thread(
+        partial(
+            read.read_note, env.vault, args["path"], start, end, max_chars=read.MAX_READ_CHARS
+        )
+    )
     first = "Note read."
-    if start is not None or end is not None:
-        first = f"Lines {start or 1} to {end or result.total_lines} of the note."
-    return _note(result, first)
+    if start is not None or end is not None or result.cut_after is not None:
+        shown_to = result.cut_after or min(end or result.total_lines, result.total_lines)
+        first = f"Lines {start or 1} to {shown_to} of the note."
+    return _note(result, first + _cut_notice(result))
 
 
 async def _vault_list(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
@@ -225,7 +323,7 @@ async def _vault_append(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
                 heading,
                 now,
                 layout=layout,
-                owner_only=owner_only_paths(env.layout),
+                owner_only=no_write_paths(env),
             )
         )
     return _note(result, "Added. The note now reads:")
@@ -234,13 +332,21 @@ async def _vault_append(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
 async def _vault_create(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
     async with env.write_lock:
         result = await asyncio.to_thread(
-            write.create, env.vault, args["path"], args["text"], layout=env.layout
+            partial(
+                write.create,
+                env.vault,
+                args["path"],
+                args["text"],
+                layout=env.layout,
+                owner_only=no_write_paths(env),
+            )
         )
     return _note(result, "Created. The note reads:")
 
 
 async def _vault_edit(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
     rel, old, new = args["path"], args["old"], args["new"]
+    day_of = _others_day(env, call, rel)
     async with env.write_lock:
         result = await asyncio.to_thread(
             edit.apply_edit,
@@ -253,8 +359,9 @@ async def _vault_edit(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
             args["reason"],
             call.mail_read_recently,
             actions_dir=env.layout.actions_dir,
-            owner_only=owner_only_paths(env.layout),
+            owner_only=no_write_paths(env),
             person=call.person,
+            day_of=env.person_names.get(day_of, day_of) if day_of is not None else None,
         )
     if result.status == "held":
         return _held(rel, old, new, result, call.person_name)
@@ -270,7 +377,7 @@ async def _vault_edit_confirm(env: ToolEnv, call: Call, args: dict[str, Any]) ->
             args["held_id"],
             call.person,
             {**env.person_names, call.person: call.person_name},
-            owner_only=owner_only_paths(env.layout),
+            owner_only=no_write_paths(env),
         )
     return _done(result)
 
@@ -282,7 +389,7 @@ async def _vault_undo(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
             env.vault,
             env.undo,
             args["edit_id"],
-            owner_only=owner_only_paths(env.layout),
+            owner_only=no_write_paths(env),
         )
     return _note(result, "Undone. The note now reads:")
 
@@ -311,6 +418,7 @@ async def _open_item_add(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
                 owner=owner,
                 assigned_by=call.person if named else None,
                 layout=env.layout,
+                owner_only=no_write_paths(env),
             )
         )
     return _note(result, "Open item created:")
@@ -343,7 +451,9 @@ _VAULT_TOOLS: tuple[ToolDef, ...] = (
         description=(
             "Search the vault's notes for words, optionally inside one folder or only in notes "
             "whose frontmatter field has a given value, and return the matching lines; it never "
-            "changes anything."
+            "changes anything. Newest notes first. The first line says whether hits were left "
+            "out. Search results are single lines: before you answer about a topic, open its "
+            "note with vault_read."
         ),
         schema=object_schema(
             {
@@ -364,7 +474,8 @@ _VAULT_TOOLS: tuple[ToolDef, ...] = (
         name="vault_read",
         description=(
             "Read a note, or a range of its lines, and return its text with the content hash "
-            "that vault_edit needs; it never changes anything."
+            "that vault_edit needs; a read longer than 100,000 characters is cut at a line end "
+            "and says which line to start the next read at; it never changes anything."
         ),
         schema=object_schema(
             {

@@ -32,10 +32,10 @@ def _promote_cliches(voice: VoiceFile) -> None:
 def record_edit(draft_text: str, final_text: str, *, ts: str | None = None) -> bool:
     if (draft_text or "").strip() == (final_text or "").strip():
         return False
-    voice = store.load_voice()
-    voice.learned_edits.append(
-        LearnedEdit(before=draft_text, after=final_text, ts=ts or datetime.now(UTC).isoformat())
-    )
-    _promote_cliches(voice)
-    store.save_voice(voice)
+    with store.voice_to_change() as voice:
+        voice.learned_edits.append(
+            LearnedEdit(before=draft_text, after=final_text, ts=ts or datetime.now(UTC).isoformat())
+        )
+        _promote_cliches(voice)
+        store.save_voice(voice)
     return True

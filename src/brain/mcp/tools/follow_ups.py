@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -12,8 +13,13 @@ from typing import Any
 
 from src.brain.actions import queue
 from src.brain.atomic_io import read_regular_text
-from src.brain.followups.close import close_follow_up
-from src.brain.followups.digest import digest_path, read_index, split_digest
+from src.brain.followups.close import (
+    close_follow_up,
+    drop_smart_reminders,
+    smart_reminder_actions,
+    smart_reminder_rationale,
+)
+from src.brain.followups.digest import collection_day, digest_path, read_index, split_digest
 from src.brain.followups.morning import latest_night, needs_and_handled
 from src.brain.mcp._common import _bounded_int, _bracket, _err, _ok, _wrap_external
 from src.brain.mcp.caller_context import ToolCaller, require_current_caller
@@ -126,9 +132,10 @@ async def follow_ups_digest(args):
         return _err(f"part {exc}")
     from src.brain.runtime.loader import resolve_user_dir
 
-    day = _utc_now().date()
+    folder = resolve_user_dir(_REPO_ROOT) / "followups"
+    day = collection_day(folder, _utc_now())
     try:
-        digest = read_regular_text(digest_path(resolve_user_dir(_REPO_ROOT) / "followups", day))
+        digest = read_regular_text(digest_path(folder, day))
     except OSError:
         return _err("no digest for today; the collector did not run")
     if not digest.strip():
@@ -213,7 +220,7 @@ def _placed(ref: str) -> tuple[str, str] | None:
     from src.brain.runtime.loader import resolve_user_dir
 
     folder = resolve_user_dir(_REPO_ROOT) / "followups"
-    placed = read_index(folder, today=_utc_now().date()).get(ref)
+    placed = read_index(folder, today=collection_day(folder, _utc_now())).get(ref)
     if placed is None or placed["source"] not in SOURCES or placed["place"] not in PLACES:
         return None
     return placed["source"], placed["place"]
@@ -391,6 +398,16 @@ def _reminder_time(raw: object) -> datetime | None:
     return moment
 
 
+_APPLE_REMINDER = {
+    "executed": " An Apple Reminder with an alert is set too.",
+    "pending": " The Apple Reminder waits for approval.",
+    "approved": " The Apple Reminder could not be made yet; it is tried again on its own.",
+    "executing": " The Apple Reminder could not be made yet; it is tried again on its own.",
+    "ambiguous": " I cannot tell whether the Apple Reminder was made; check the Reminders app.",
+    "partial": " The Apple Reminder was only partly made; check the Reminders app.",
+}
+
+
 @brain_tool(
     name="remind_me",
     description=(
@@ -441,11 +458,12 @@ async def remind_me(args):
             return _err(f"{item['id']} is {item['status']}; set a reminder on an open item")
         follow_up_id = item["id"]
     else:
-        follow_up_id, note, refusal = _open_item(caller, summary, area)
+        follow_up_id, _note, refusal = _open_item(caller, summary, area)
         if refusal:
             return _err(refusal)
-        if note not in ("added", "already open"):
-            return _err(f"{follow_up_id} {note}")
+        # The person asks for it now, so an item that was closed before is open again.
+        for closed in CLOSED:
+            update_follow_up(follow_up_id, status="open", expected_status=closed)
     set_follow_up_reminder(
         follow_up_id, remind_at=moment.astimezone(UTC).strftime(_STAMP),
         channel=caller.slack_channel, thread_ts=caller.slack_thread_ts, context=context.strip(),
@@ -457,17 +475,26 @@ async def remind_me(args):
         return _ok(said + " This chat cannot add Apple Reminders, so it is Slack only.")
     from src.brain.mcp.tools.actions import propose_action
 
+    earlier = smart_reminder_actions(get_follow_up(follow_up_id) or {"id": follow_up_id})
     proposed = await propose_action({
         "type": "create_reminder",
         "payload": {"title": " ".join(summary.split())[:200], "due": moment.isoformat(),
                     "notes": context.strip()[:500]},
-        "rationale": f"smart reminder for {follow_up_id}",
+        "rationale": smart_reminder_rationale(follow_up_id),
+        # A time that was set, moved and set again is a new request, not a repeated call.
+        "occurrence_key": f"remind_me:{uuid.uuid4().hex}",
     })
     found = _PROPOSAL_ID.search(str((proposed.get("content") or [{}])[0].get("text") or ""))
-    if proposed.get("is_error") or found is None:
-        return _ok(said + " The Apple Reminder could not be added.")
-    add_follow_up_action(follow_up_id, found.group(1))
-    return _ok(said + " An Apple Reminder with an alert is set too.")
+    status = ""
+    if not proposed.get("is_error") and found is not None:
+        add_follow_up_action(follow_up_id, found.group(1))
+        status = str((queue.get(found.group(1)) or {}).get("status") or "")
+    said += _APPLE_REMINDER.get(status, " The Apple Reminder could not be added.")
+    if earlier and status == "executed":
+        await drop_smart_reminders(follow_up_id, earlier)
+    elif earlier:
+        said += " The old Apple Reminder is still set."
+    return _ok(said)
 
 
 @dataclass(frozen=True)

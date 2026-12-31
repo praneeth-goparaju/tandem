@@ -143,3 +143,31 @@ def test_bot_message_rejects_raw_slack_destination_before_backend_call() -> None
     assert result["isError"] is True
     assert "not an allowed property" in result["content"][0]["text"]
     assert backend.calls == [("list", None)]
+
+
+@pytest.mark.parametrize("name, says", [("mail_archive_batch", "may have been done"), ("mail_search", "took too long")])
+def test_a_tool_that_ran_out_of_time_says_what_that_means(name, says) -> None:
+    from src.gateway.backend import BackendTimeoutError
+
+    class SlowBackend(FakeBackend):
+        def invoke(self, operation, payload=None):
+            if operation == "call":
+                raise BackendTimeoutError("backend exceeded 600 seconds")
+            return self.catalog
+
+    profile = load_profile({"BRAIN_MCP_PROFILE": "trusted", "BRAIN_MCP_ALLOW_WRITES": "1"})
+    catalog = [{"name": tool, "description": "d", "input_schema": {}} for tool in profile.tool_names]
+    result = ToolService(SlowBackend(catalog), profile).call_tool(name, {})
+    assert result["isError"] is True
+    assert says in result["content"][0]["text"]
+
+
+def test_a_tool_that_is_switched_off_is_not_offered_and_not_missing() -> None:
+    catalog = _read_catalog()
+    for tool in catalog:
+        if tool["name"] == "follow_ups_list":
+            tool["switched_off"] = True
+    service = ToolService(FakeBackend(catalog), load_profile({}))
+    names = [tool["name"] for tool in service.list_tools()]
+    assert "follow_ups_list" not in names and len(names) == len(catalog) - 1
+    assert service.call_tool("follow_ups_list", {})["isError"] is True

@@ -386,12 +386,12 @@ def _vault_change_lines(change: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _insert_line_review(payload: Mapping[str, Any]) -> tuple[str, ...]:
     from src.brain.actions.handlers.insert_vault_line import insert_after_anchor
-    from src.brain.atomic_io import confined_path, read_regular_text
+    from src.brain.atomic_io import confined_path, read_regular_text_exact
     from src.orchestrator.config import VAULT_PATH
 
     rel = validate_vault_note_path(payload.get("path"))
     try:
-        current = read_regular_text(confined_path(VAULT_PATH, rel))
+        current = read_regular_text_exact(confined_path(VAULT_PATH, rel))
     except FileNotFoundError as exc:
         raise ValueError("vault target does not exist") from exc
     insertion = insert_after_anchor(current, payload["anchor"], payload["text"])

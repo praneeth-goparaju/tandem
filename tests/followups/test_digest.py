@@ -320,3 +320,10 @@ def test_write_index_keeps_the_seven_newest_indexes_and_leaves_the_digests(tmp_p
         "digest-2026-10-01.md",
         *[f"index-2026-10-0{day}.json" for day in range(3, 10)],
     ]
+
+
+def test_half_an_emoji_does_not_stop_the_digest(tmp_path):
+    broken = entry("cut in the middle \ud83d", thread="also \ude00 here")
+    digest = render_digest([broken])
+    write_digest(tmp_path / "followups", digest, today=date(2026, 10, 14))
+    assert "cut in the middle ?" in digest and "also ? here" in digest
