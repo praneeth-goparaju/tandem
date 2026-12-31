@@ -44,6 +44,14 @@ def slack(isolated_db, monkeypatch):
     monkeypatch.setattr("src.brain.mcp.tools.morning_cards._today_agenda", agenda)
     notifier = FakeNotifier()
     monkeypatch.setattr("src.brain.mcp._common.notifier", lambda: notifier)
+    notifier.reviews = []
+    notifier.review_error = None
+
+    async def review(action_id, area, agent):
+        notifier.reviews.append((action_id, area))
+        return notifier.review_error
+
+    monkeypatch.setattr("src.brain.mcp.tools.actions._ensure_scheduled_review", review)
     return notifier
 
 
@@ -126,16 +134,72 @@ def test_a_follow_up_card_carries_its_id(slack):
     assert get_card(card_id)["follow_up_id"] == item
 
 
-def test_approvals_that_are_not_pending_or_from_another_area_are_dropped(slack):
-    queue.insert(Action(id="abcdef123456", type=ActionType.PUSH_NOTIFICATION, payload={"title": "t", "message": "m"},
-                        rationale="r", origin_agent="humans", origin_area="humans"))
-    queue.insert(Action(id="123456abcdef", type=ActionType.PUSH_NOTIFICATION, payload={"title": "t", "message": "m2"},
-                        rationale="r", origin_agent="health", origin_area="health"))
-    result = send("private", [card(approvals=[{"id": "abcdef123456", "label": "Send"},
-                                              {"id": "123456abcdef", "label": "Other"}])])
-    buttons = [e["text"]["text"] for e in slack.posts[3]["blocks"][-1]["elements"]]
-    assert "Send" in buttons and "Other" not in buttons
-    assert "123456abcdef" in text(result)
+def propose(action_id, agent, status="pending"):
+    queue.insert(Action(id=action_id, type=ActionType.PUSH_NOTIFICATION, payload={"title": "t", "message": action_id},
+                        rationale="r", origin_agent=agent, origin_area=agent))
+    if status != "pending":
+        queue.transition_status(action_id, "pending", status)
+    return action_id
+
+
+@pytest.mark.parametrize("agent, status", [("health", "pending"), ("humans", "rejected")])
+def test_an_approval_that_cannot_be_a_button_is_refused_before_anything_is_sent(slack, agent, status):
+    """The card's text may say "tap Approve", so the button may not silently go missing."""
+    fine, bad = propose("abcdef123456", "humans"), propose("123456abcdef", agent, status)
+    result = send("private", [card(approvals=[{"id": fine, "label": "Send"}, {"id": bad, "label": "Other"}])])
+    assert result["is_error"] and bad in text(result) and "nothing was sent" in text(result)
+    assert fine not in text(result)
+    assert slack.posts == []
+
+
+def test_the_night_runs_proposal_goes_on_the_card_of_its_item(slack):
+    from src.db import set_follow_up_work
+
+    item, action = follow_up("private"), propose("abcdef123456", "follow_up")
+    set_follow_up_work(item, outcome="prepared", action_ids=[action], night_of="2026-10-16")
+    result = send("private", [card(follow_up_id=item, approvals=[{"id": action, "label": "Add"}])])
+    assert not result.get("is_error"), text(result)
+    assert "Add" in [e["text"]["text"] for e in slack.posts[3]["blocks"][-1]["elements"]]
+    assert slack.reviews == [(action, "follow_up")]
+
+
+def test_a_private_runs_proposal_is_not_approved_from_the_shared_channel(slack):
+    from src.db import set_follow_up_work
+
+    item, action = follow_up("shared"), propose("abcdef123456", "follow_up")
+    set_follow_up_work(item, outcome="prepared", action_ids=[action], night_of="2026-10-16")
+    result = send("shared", [card("family", follow_up_id=item, approvals=[{"id": action, "label": "Add"}])])
+    assert result["is_error"] and "private channel" in text(result)
+    assert slack.posts == []
+
+
+@pytest.mark.parametrize("error", [None, "notifier failed"])
+def test_a_card_offers_approve_only_once_the_exact_review_was_delivered(slack, error):
+    slack.review_error = error
+    action = propose("abcdef123456", "humans")
+    result = send("private", [card(approvals=[{"id": action, "label": "Send"}])])
+    assert slack.reviews == [(action, "humans")]
+    assert bool(result.get("is_error")) is (error is not None)
+    assert bool(slack.posts) is (error is None)
+
+
+@pytest.mark.parametrize("failures, retried", [(1, True), (2, False)])
+def test_a_failed_thread_reply_does_not_stop_the_cards(slack, monkeypatch, failures, retried):
+    post, left = slack.post_blocks, [failures]
+
+    async def flaky(**kwargs):
+        if kwargs.get("thread_ts") == "1.0" and left[0]:
+            left[0] -= 1
+            return None
+        return await post(**kwargs)
+
+    monkeypatch.setattr(slack, "post_blocks", flaky)
+    result = send("private", [card()])
+
+    assert not result.get("is_error")
+    assert [p["blocks"][0]["text"]["text"].splitlines()[0] for p in slack.posts if not p["thread_ts"]][1] == "🎂 *Anjali Rao*"
+    assert len(slack.posts) == (4 if retried else 3)
+    assert ("already in the channel" in text(result)) is not retried
 
 
 def test_only_the_closing_run_posts_cards(slack):
@@ -265,3 +329,26 @@ def test_the_agenda_lists_all_day_first_then_by_time_and_says_when_a_source_fail
 
     monkeypatch.setattr(icloud_read, "today_events", broken)
     assert "Calendar could not be read" in asyncio.run(morning_cards._today_agenda())
+
+
+def test_an_all_day_event_is_listed_as_all_day_and_first(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    import icalendar
+
+    from src.brain.mcp.tools import icloud_read
+
+    def event(start: str):
+        return SimpleNamespace(icalendar_instance=icalendar.Calendar.from_ical(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:1\r\n"
+            f"SUMMARY:{'Holiday' if 'DATE' in start else 'Early'}\r\n{start}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+
+    found = [event("DTSTART:20261017T063000"), event("DTSTART;VALUE=DATE:20261017"),
+             event("DTSTART;VALUE=DATE:20261018")]
+    calendar = SimpleNamespace(search=lambda **_: found)
+    principal = SimpleNamespace(calendars=lambda: [calendar])
+    monkeypatch.setattr(icloud_read, "caldav_client", lambda: SimpleNamespace(principal=lambda: principal))
+
+    assert icloud_read.today_events(date(2026, 10, 17)) == [("all day", "Holiday"), ("06:30", "Early")]

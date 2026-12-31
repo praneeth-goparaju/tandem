@@ -31,14 +31,16 @@ these hold:
   changed, added or removed, each with one plain word or date as its value.
   Every other frontmatter line must stay as it was, in the same order, and
   every other field must still read the same when the block is parsed;
+- the note is not in the other person's daily notes;
 - fewer than 20 edits by the same person's chats ran in the last 60 minutes;
 - the chat has not read mail in the last 30 minutes.
 
-Lines are counted by comparing the whole note before and after the edit with
-``difflib``. YAML and Markdown end a line at ``\\r\\n``, ``\\r`` or ``\\n``, so all
+Lines are counted by comparing the note before and after the edit with
+``difflib``, without the equal lines at its start and end. YAML and Markdown end a line at ``\\r\\n``, ``\\r`` or ``\\n``, so all
 three are turned into ``\\n`` before anything is counted; otherwise a lone
 ``\\r`` could hide extra lines from every rule. Every edit that runs is
-recorded in the undo store with the note's hash after the edit. ``undo`` puts
+recorded in the undo store with the note's hash after the edit, and the row is
+recorded before the note is written, so no note changes without one. ``undo`` puts
 the old passage back only while the note still has that hash, so it never
 overwrites a later change.
 
@@ -49,8 +51,11 @@ person can undo any edit.
 from __future__ import annotations
 
 import difflib
+import hashlib
+import logging
 import posixpath
 import re
+import sqlite3
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -62,13 +67,17 @@ import yaml
 
 from src.brain.connector.layout import DEFAULT_LAYOUT
 from src.brain.connector.people import DEFAULT_PERSON_KEY, DEFAULT_PERSON_NAME
+from src.brain.connector.vault import note_yaml
 from src.brain.connector.vault.coordination import StaleVersion, coordinated_write
 from src.brain.connector.vault.paths import OWNER_ONLY, check_writable
 from src.brain.connector.vault.read import ReadResult, _split_lines
 from src.brain.connector.vault.undo_store import UndoStore
 from src.brain.connector.vault.write import _read_back, _read_strict, _refuse_placeholder
 
+_logger = logging.getLogger(__name__)
+
 MAX_LINES = 10
+MAX_COMPARED = 1000
 MAX_EDITS_PER_HOUR = 20
 MIN_REASON_WORDS = 3
 FRONTMATTER_FENCE = "---"
@@ -128,8 +137,8 @@ def _is_record_state_line(line: str) -> bool:
 
 def _parsed(block: list[str]) -> dict[object, object] | None:
     try:
-        data = yaml.safe_load("".join(block[1:-1]))
-    except Exception:
+        data = note_yaml.load("".join(block[1:-1]))
+    except yaml.YAMLError:
         return None
     return data if isinstance(data, dict) else None
 
@@ -218,6 +227,34 @@ def _first_index(note: str, old: str) -> int | None:
     return None if index == -1 else index
 
 
+def changed_blocks(before: list[str], after: list[str]) -> list[tuple[range, range]]:
+    """The blocks of lines that differ, as their indexes in ``before`` and in ``after``.
+
+    The equal lines at the start and at the end are left out before the comparison,
+    because its time grows with the square of what it is given and every other
+    vault write waits for it. A block of more than ``MAX_COMPARED`` lines counts
+    as changed as a whole.
+    """
+    shorter = min(len(before), len(after))
+    head = 0
+    while head < shorter and before[head] == after[head]:
+        head += 1
+    tail = 0
+    while tail < shorter - head and before[-1 - tail] == after[-1 - tail]:
+        tail += 1
+    old, new = before[head : len(before) - tail], after[head : len(after) - tail]
+    if not old and not new:
+        return []
+    if max(len(old), len(new)) > MAX_COMPARED:
+        return [(range(head, head + len(old)), range(head, head + len(new)))]
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    return [
+        (range(head + i1, head + i2), range(head + j1, head + j2))
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes()
+        if tag != "equal"
+    ]
+
+
 def decide(
     rel: str,
     note_text: str,
@@ -227,9 +264,11 @@ def decide(
     mail_read_recently: bool,
     *,
     actions_dir: str = DEFAULT_LAYOUT.actions_dir,
+    day_of: str | None = None,
 ) -> Decision:
     """Say whether replacing ``old`` with ``new`` in ``note_text`` may run without a tap.
 
+    ``day_of`` is the name of the other person whose daily notes the note is in.
     When the edit is held, ``reason`` names every rule it breaks, joined by
     ``"; "``.
     """
@@ -242,17 +281,14 @@ def decide(
         raw_start = index
     before, after = _one_line_end(raw_before), _one_line_end(raw_after)
     before_lines, after_lines = _split_lines(before), _split_lines(after)
-    matcher = difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False)
     before_seen: set[int] = set()
     after_seen: set[int] = set()
     replaced = removed = 0
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        replaced += max(i2 - i1, j2 - j1)
-        removed += i2 - i1
-        before_seen.update(range(i1, min(i2 + 1, len(before_lines))))
-        after_seen.update(range(j1, min(j2 + 1, len(after_lines))))
+    for gone, came in changed_blocks(before_lines, after_lines):
+        replaced += max(len(gone), len(came))
+        removed += len(gone)
+        before_seen.update(range(gone.start, min(gone.stop + 1, len(before_lines))))
+        after_seen.update(range(came.start, min(came.stop + 1, len(after_lines))))
     start = len(_one_line_end(raw_before[:raw_start]))
     before_seen.update(
         _touched_lines(before, start, len(_one_line_end(raw_before[: raw_start + len(old)])))
@@ -286,6 +322,8 @@ def decide(
         broken.append("changes frontmatter")
     if edits_last_hour >= MAX_EDITS_PER_HOUR:
         broken.append(f"{edits_last_hour} edits already ran in the last hour")
+    if day_of is not None:
+        broken.append(f"is in {day_of}'s daily notes")
     if mail_read_recently:
         broken.append("this chat read mail in the last 30 minutes")
     if broken:
@@ -322,9 +360,24 @@ def _write_edit(
     expected_hash: str,
     person: str,
 ) -> tuple[str, ReadResult]:
+    """Record the undo row, then write the note; a write that fails takes the row away again.
+
+    The row is recorded first so that a note is never changed without a way
+    to undo it. If the connector stops between the two steps, the row that is
+    left names a hash the note never had, so ``undo`` refuses it.
+    """
     index = text.index(old)
-    written = coordinated_write(path, text[:index] + new + text[index + len(old) :], expected_hash)
-    edit_id = store.record(rel, old, new, written, index, person)
+    after = text[:index] + new + text[index + len(old) :]
+    hash_after = hashlib.sha256(after.encode("utf-8")).hexdigest()
+    edit_id = store.record(rel, old, new, hash_after, index, person)
+    try:
+        written = coordinated_write(path, after, expected_hash)
+    except BaseException:
+        try:
+            store.forget(edit_id)
+        except (OSError, sqlite3.Error):
+            _logger.warning("undo row of an edit that was not written could not be removed")
+        raise
     return edit_id, _read_back(vault, rel, written)
 
 
@@ -341,6 +394,7 @@ def apply_edit(
     actions_dir: str = DEFAULT_LAYOUT.actions_dir,
     owner_only: tuple[str, ...] = OWNER_ONLY,
     person: str = DEFAULT_PERSON_KEY,
+    day_of: str | None = None,
 ) -> EditResult:
     """Replace the one place ``old`` appears in the note with ``new``, or hold the edit.
 
@@ -368,7 +422,14 @@ def apply_edit(
         )
     edits_last_hour = store.edits_since(datetime.now(UTC) - timedelta(hours=1), person)
     decision = decide(
-        rel, text, old, new, edits_last_hour, mail_read_recently, actions_dir=actions_dir
+        rel,
+        text,
+        old,
+        new,
+        edits_last_hour,
+        mail_read_recently,
+        actions_dir=actions_dir,
+        day_of=day_of,
     )
     if not decision.allow:
         held_id = store.hold(rel, old, new, expected_hash, reason, person)

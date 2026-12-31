@@ -6,7 +6,6 @@ import imaplib
 import os
 import re
 import sqlite3
-import ssl
 import stat
 import sys
 from contextlib import closing
@@ -17,6 +16,7 @@ import yaml
 
 from src.brain.atomic_io import read_regular_text
 from src.brain.doctor import Issue, register
+from src.brain.mcp.tools._icloud import open_imap
 
 _INCLUDE_RE = re.compile(r'{%\s*include\s+"([^"]+)"\s*%}')
 
@@ -84,7 +84,7 @@ def check_chain_targets(cfg, repo_root: Path) -> list[Issue]:
 def check_scheduler_configuration(cfg, repo_root: Path) -> list[Issue]:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-    from apscheduler.triggers.cron import CronTrigger
+    from src.orchestrator.schedule import cron_trigger
 
     timezone = os.getenv("TIMEZONE", "UTC")
     issues: list[Issue] = []
@@ -97,7 +97,7 @@ def check_scheduler_configuration(cfg, repo_root: Path) -> list[Issue]:
             if not mode.schedule:
                 continue
             try:
-                CronTrigger.from_crontab(mode.schedule, timezone=timezone)
+                cron_trigger(mode.schedule, timezone=timezone)
             except (TypeError, ValueError) as exc:
                 issues.append(Issue(
                     file=f"modes.yaml::{name}",
@@ -132,20 +132,27 @@ def check_scheduler_configuration(cfg, repo_root: Path) -> list[Issue]:
                 file=".env",
                 message=f"{env_name} must be an absolute path when configured",
             ))
-    backup_expected = os.getenv("BRAIN_BACKUP_EXPECTED", "").strip()
-    if backup_expected not in {"", "0", "1"}:
+    backup_expected = os.getenv("BRAIN_BACKUP_EXPECTED", "").strip().casefold()
+    if backup_expected not in {"", "0", "1", "offsite"}:
         issues.append(Issue(
             file=".env",
-            message="BRAIN_BACKUP_EXPECTED must be 0 or 1 when configured",
+            message="BRAIN_BACKUP_EXPECTED must be 0, 1 or offsite when configured",
         ))
     return issues
 
 
+@register(severity="warn")
+def check_risk_policy(cfg, repo_root: Path) -> list[Issue]:
+    """A misspelt type or level in risk_policy.yaml leaves an action at the shipped level."""
+    from src.brain.mcp.tools.actions import read_risk_policy
+
+    return [Issue(file=str(path), message=problem) for path, problem in read_risk_policy()[1]]
+
+
 @register(severity="error")
 def check_public_discovery_configuration(cfg, repo_root: Path) -> list[Issue]:
-    from apscheduler.triggers.cron import CronTrigger
-
     from src.orchestrator.public_discovery import load_config, public_config_path
+    from src.orchestrator.schedule import cron_trigger
 
     try:
         config = load_config(repo_root)
@@ -163,7 +170,7 @@ def check_public_discovery_configuration(cfg, repo_root: Path) -> list[Issue]:
             message="enabled public discovery requires at least one public query",
         ))
     try:
-        CronTrigger.from_crontab(config.schedule, timezone=os.getenv("TIMEZONE", "UTC"))
+        cron_trigger(config.schedule, timezone=os.getenv("TIMEZONE", "UTC"))
     except (TypeError, ValueError) as exc:
         issues.append(Issue(
             file=str(public_config_path(repo_root)),
@@ -1024,7 +1031,7 @@ def check_icloud_caldav_reachable(cfg, repo_root: Path) -> list[Issue]:
             status = resp.status
         finally:
             conn.close()
-    except (TimeoutError, OSError, ssl.SSLError) as e:
+    except (OSError, http.client.HTTPException) as e:
         return [Issue(file=".env", message=f"caldav.icloud.com unreachable: {e}")]
 
     if status == 401:
@@ -1050,7 +1057,7 @@ def check_icloud_imap_reachable(cfg, repo_root: Path) -> list[Issue]:
     imap_user = os.getenv("ICLOUD_IMAP_USER") or apple_id
 
     try:
-        with imaplib.IMAP4_SSL("imap.mail.me.com", 993, timeout=_ICLOUD_NETWORK_TIMEOUT) as m:
+        with open_imap("imap.mail.me.com", 993, timeout=_ICLOUD_NETWORK_TIMEOUT) as m:
             try:
                 m.login(imap_user, app_pw)
             except imaplib.IMAP4.error as e:
@@ -1062,7 +1069,7 @@ def check_icloud_imap_reachable(cfg, repo_root: Path) -> list[Issue]:
                 m.logout()
             except imaplib.IMAP4.error:
                 pass
-    except (TimeoutError, OSError, ssl.SSLError) as e:
+    except (OSError, imaplib.IMAP4.error) as e:
         return [Issue(file=".env", message=f"imap.mail.me.com unreachable: {e}")]
     return []
 
@@ -1075,7 +1082,7 @@ def check_gmail_imap_reachable(cfg, repo_root: Path) -> list[Issue]:
         return []
 
     try:
-        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=_ICLOUD_NETWORK_TIMEOUT) as m:
+        with open_imap("imap.gmail.com", 993, timeout=_ICLOUD_NETWORK_TIMEOUT) as m:
             try:
                 m.login(addr, pw)
             except imaplib.IMAP4.error as e:
@@ -1087,7 +1094,7 @@ def check_gmail_imap_reachable(cfg, repo_root: Path) -> list[Issue]:
                 m.logout()
             except imaplib.IMAP4.error:
                 pass
-    except (TimeoutError, OSError, ssl.SSLError) as e:
+    except (OSError, imaplib.IMAP4.error) as e:
         return [Issue(file=".env", message=f"imap.gmail.com unreachable: {e}")]
     return []
 
@@ -1127,7 +1134,7 @@ def check_icloud_carddav_reachable(cfg, repo_root: Path) -> list[Issue]:
             status = resp.status
         finally:
             conn.close()
-    except (TimeoutError, OSError, ssl.SSLError) as e:
+    except (OSError, http.client.HTTPException) as e:
         return [Issue(file=".env", message=f"contacts.icloud.com unreachable: {e}")]
 
     if status == 401:
@@ -1213,25 +1220,42 @@ def _age_minutes(iso_ts: str) -> float | None:
 _BACKUP_FRESHNESS_LIMIT_MIN = 36 * 60
 
 
-@register(severity="warn")
-def check_backup_freshness(cfg, repo_root: Path) -> list[Issue]:
-    if os.getenv("BRAIN_BACKUP_EXPECTED", "").strip() != "1":
-        return []
+def _backup_stamps(expected: str) -> list[Path]:
+    """The stamps that must be fresh: one for each backup that ever worked on this machine.
 
+    ``offsite`` asks for the off-machine backup even when it has never run.
+    """
     from src.orchestrator import config
 
+    folder = Path(config.MEMORY_DB_PATH).parent
+    local = folder / "local-backup.stamp"
     override = os.getenv("BRAIN_BACKUP_STAMP_PATH", "").strip()
-    stamp = (
-        Path(override).expanduser()
-        if override
-        else Path(config.MEMORY_DB_PATH).parent / "backup-success.stamp"
-    )
+    offsite = Path(override).expanduser() if override else folder / "offsite-backup.stamp"
+    seen = [path for path in (local, offsite) if os.path.lexists(path)]
+    if expected == "offsite" and offsite not in seen:
+        seen.append(offsite)
+    if seen:
+        return seen
+    # Both backups wrote this one before each got its own.
+    older = folder / "backup-success.stamp"
+    return [older if os.path.lexists(older) else local]
+
+
+@register(severity="warn", connector=True)
+def check_backup_freshness(cfg, repo_root: Path) -> list[Issue]:
+    expected = os.getenv("BRAIN_BACKUP_EXPECTED", "").strip().casefold()
+    if expected not in {"1", "offsite"}:
+        return []
+    return [issue for stamp in _backup_stamps(expected) for issue in _stamp_issues(stamp)]
+
+
+def _stamp_issues(stamp: Path) -> list[Issue]:
     try:
         info = stamp.lstat()
     except FileNotFoundError:
         return [Issue(
             file=str(stamp),
-            message="backup success stamp is missing; no successful backup is recorded",
+            message=f"backup success stamp {stamp.name} is missing; no successful backup is recorded",
         )]
     except OSError as exc:
         return [Issue(
@@ -1277,8 +1301,8 @@ def check_backup_freshness(cfg, repo_root: Path) -> list[Issue]:
         return [Issue(
             file=str(stamp),
             message=(
-                f"backup is stale: last successful completion was {age / 60:.1f} "
-                "hours ago (limit 36 hours)"
+                f"backup is stale: last successful completion of {stamp.name} was "
+                f"{age / 60:.1f} hours ago (limit 36 hours)"
             ),
         )]
     return []

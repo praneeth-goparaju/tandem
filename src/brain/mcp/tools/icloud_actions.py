@@ -43,8 +43,10 @@ async def _propose(
 @brain_tool(
     name="create_calendar_event",
     description=(
-        "Propose creating a new iCloud calendar event. Default risk: confirm "
-        "(needs Slack ✅). Required: summary, start, end (ISO 8601), rationale. Optional: "
+        "Create a new iCloud calendar event. An event with only the owner on it is "
+        "created at once, whatever risk says; one with attendees waits for approval. "
+        "Required: summary, start, end (ISO 8601; without an offset it is the owner's "
+        "local time), rationale. Optional: "
         "all_day, location, description, attendees, calendar_name, and "
         "alarm_minutes_before (default 60; 0 fires at the start)."
     ),
@@ -78,10 +80,14 @@ async def create_calendar_event(args):
 @brain_tool(
     name="update_calendar_event",
     description=(
-        "Propose updating an existing iCloud calendar event by its CalDAV URL "
-        "(from calendar_list_events). Default risk: confirm. Pass only the "
+        "Update an existing iCloud calendar event by its CalDAV URL (from "
+        "calendar_list_events). An event with only the owner on it is changed or "
+        "cancelled at once, whatever risk says; one with attendees or an organizer "
+        "waits for approval. Pass only the "
         "fields you want to change (summary, start, end, location, description, "
-        "cancelled). Concurrency-safe: the handler retries on ETag races once."
+        "cancelled). A new start alone keeps the length. The URL of one occurrence "
+        "names the whole series: a repeating event is refused unless whole_series "
+        "is true. Concurrency-safe: the handler retries on ETag races once."
     ),
     input_schema={
         "type": "object",
@@ -93,6 +99,10 @@ async def create_calendar_event(args):
             "location": {"type": "string"},
             "description": {"type": "string"},
             "cancelled": {"type": "boolean"},
+            "whole_series": {
+                "type": "boolean",
+                "description": "True only after the person agreed to change every occurrence.",
+            },
             "rationale": {"type": "string"},
             "source_finding_ids": {"type": "array", "items": {"type": "string"}},
             "risk": {"type": "string", "enum": ["auto", "confirm", "manual"]},
@@ -103,7 +113,7 @@ async def create_calendar_event(args):
 async def update_calendar_event(args):
     payload = _payload(args, (
         "event_url", "summary", "start", "end", "location", "description",
-        "cancelled",
+        "cancelled", "whole_series",
     ))
     return await _propose(ActionType.UPDATE_CALENDAR_EVENT, payload, args)
 
@@ -407,11 +417,10 @@ async def create_reminder(args):
 @brain_tool(
     name="complete_reminder",
     description=(
-        "Propose marking one Apple Reminder complete by its identifier from "
-        "reminders_list. A trusted local interactive MCP client executes this "
-        "immediately through the audited action queue; other callers default "
-        "to confirmation. The handler saves the change through EventKit and "
-        "reads it back before reporting success."
+        "Mark one Apple Reminder complete by its identifier from reminders_list. "
+        "This runs at once, unless the owner's risk_policy.yaml asks for approval. "
+        "The handler saves the change through EventKit and reads it back before "
+        "reporting success."
     ),
     input_schema={
         "type": "object",

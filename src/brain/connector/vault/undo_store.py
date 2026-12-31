@@ -162,6 +162,11 @@ class UndoStore:
             )
         return edit_id
 
+    def forget(self, edit_id: str) -> None:
+        """Remove the row of an edit that was recorded but never written to the note."""
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM edits WHERE edit_id = ?", (edit_id,))
+
     def get(self, edit_id: str) -> UndoRow:
         """Return the edit with ``edit_id``; raises ``KeyError`` if there is none."""
         with self._transaction() as conn:

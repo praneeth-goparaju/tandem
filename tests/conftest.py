@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 import socket
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -97,15 +99,18 @@ def isolated_db(monkeypatch, tmp_path):
 
     yield dbmod
 
-    if hasattr(dbmod, "_local") and getattr(dbmod._local, "conn", None) is not None:
-        try:
-            dbmod._local.conn.close()
-        except Exception:
-            pass
+    conn = getattr(dbmod._local, "conn", None)
+    left_open = False
+    if conn is not None:
+        with contextlib.suppress(sqlite3.ProgrammingError):
+            left_open = conn.in_transaction
+            conn.close()
         dbmod._local.conn = None
 
     importlib.reload(cfg)
     importlib.reload(dbmod)
+    # An open transaction blocks other processes and keeps later reads of this one stale.
+    assert not left_open, "a database write was neither committed nor rolled back"
 
 
 @pytest.fixture

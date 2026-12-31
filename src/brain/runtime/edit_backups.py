@@ -37,6 +37,8 @@ def keep_copy(target: Path, relative: str, *, now: datetime | None = None) -> Pa
     """
     if not target.is_file():
         return None
+    if Path(relative).is_absolute() or ".." in Path(relative).parts:
+        raise OSError(f"{relative!r} is not a path inside the vault")
     moment = now or datetime.now()
     destination = backup_root() / moment.strftime("%Y-%m-%d") / f"{relative}.{moment:%H%M%S%f}"
     _private_folders(destination.parent)

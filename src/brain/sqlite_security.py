@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+from contextlib import suppress
 from pathlib import Path
 
 from src.brain.atomic_io import ensure_real_directory
@@ -26,7 +27,9 @@ def secure_existing_sqlite_file(path: Path) -> None:
         raise RuntimeError(f"database path is not a regular file: {path}")
     if hasattr(os, "getuid") and value.st_uid != os.getuid():
         raise PermissionError(f"database file is not owned by this user: {path}")
-    os.chmod(path, 0o600, follow_symlinks=False)
+    # Another process may delete the journal between the check and this line.
+    with suppress(FileNotFoundError):
+        os.chmod(path, 0o600, follow_symlinks=False)
 
 
 def secure_sqlite_path(path: Path) -> Path:

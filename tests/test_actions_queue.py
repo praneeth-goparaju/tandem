@@ -334,3 +334,87 @@ def test_approval_provenance_is_write_once_after_decision(isolated_db) -> None:
     assert row["approval_actor"] == "UOWNER"
     assert row["approval_channel"] == "slack_button"
     assert row["approval_signal"] == "approved by UOWNER"
+
+
+def _finish(action_id: str, status: str) -> None:
+    from src.brain.actions import queue
+
+    assert queue.transition_status(action_id, "pending", "approved")
+    assert queue.transition_status(action_id, "approved", status, result="done")
+
+
+@pytest.mark.parametrize(
+    "kind, payload",
+    [
+        ("update_calendar_event", {"event_url": "https://x/1.ics", "start": "2026-10-14T10:00"}),
+        ("complete_reminder", {"identifier": "R-1"}),
+    ],
+)
+def test_a_change_that_ran_can_be_asked_for_again(isolated_db, kind, payload) -> None:
+    """Moved to 10, to 12 and back to 10; or a repeating reminder, done again the next day."""
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+
+    kwargs = {"type": ActionType(kind), "payload": payload, "rationale": "test"}
+    queue.insert(Action(id="a1", **kwargs))
+    with pytest.raises(queue.DuplicateActionError):
+        queue.insert(Action(id="a2", **kwargs))
+
+    _finish("a1", "executed")
+    queue.insert(Action(id="a3", **kwargs))
+    assert queue.get("a3")["status"] == "pending"
+    with pytest.raises(queue.DuplicateActionError):
+        queue.insert(Action(id="a4", **kwargs))
+
+
+@pytest.mark.parametrize("status, again", [("failed", True), ("ambiguous", False), ("partial", False)])
+def test_only_an_action_that_did_nothing_can_be_tried_again_at_once(
+    isolated_db, status, again
+) -> None:
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+
+    kwargs = {
+        "type": ActionType.CREATE_REMINDER, "payload": {"title": "Milk"}, "rationale": "test",
+    }
+    queue.insert(Action(id="a1", **kwargs))
+    _finish("a1", status)
+    if again:
+        queue.insert(Action(id="a2", **kwargs))
+        assert queue.get("a2")["status"] == "pending"
+    else:
+        with pytest.raises(queue.DuplicateActionError):
+            queue.insert(Action(id="a2", **kwargs))
+
+
+def test_recent_history_is_the_newest_actions_and_the_queue_is_the_oldest(isolated_db) -> None:
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+
+    for number in range(6):
+        queue.insert(Action(
+            id=f"a{number}", type=ActionType.PUSH_NOTIFICATION, payload={"message": str(number)},
+            rationale="r", created_at=f"2026-10-1{number}T05:00:00",
+        ))
+    assert [row["id"] for row in queue.list_by_status("pending", limit=2)] == ["a0", "a1"]
+    for number in range(6):
+        _finish(f"a{number}", "executed")
+    assert [row["id"] for row in queue.list_by_status("executed", limit=2)] == ["a5", "a4"]
+
+
+def test_the_action_list_says_when_there_are_more(isolated_db) -> None:
+    import asyncio
+
+    from src.brain.actions import queue
+    from src.brain.actions.types import Action, ActionType
+    from src.brain.mcp.caller_context import ToolCaller, caller_scope
+    from src.brain.mcp.tools.actions import list_pending_actions
+
+    for number in range(3):
+        queue.insert(Action(
+            id=f"a{number}", type=ActionType.PUSH_NOTIFICATION, payload={"message": str(number)},
+            rationale="r", origin_agent="career", origin_area="career",
+        ))
+    with caller_scope(ToolCaller(agent="career", area="career")):
+        said = [asyncio.run(list_pending_actions({"limit": limit}))["content"][0]["text"] for limit in (2, 3)]
+    assert "there are more" in said[0] and "there are more" not in said[1]

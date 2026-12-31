@@ -61,13 +61,21 @@ async def store_finding(args):
     now = utcnow()
     finding_id = short_id()
 
-    cursor = conn.execute(
-        "INSERT OR IGNORE INTO findings (id,agent,category,title,detail,action,source_url,confidence,created_at,expires_at,content_hash,reasoning,from_outside) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (finding_id, agent, category, title, detail, args.get("action", ""),
-         args.get("source_url", ""), args.get("confidence", "MEDIUM"), now,
-         (datetime.now(UTC) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S"), h, reasoning,
-         1 if caller.outside_content else 0),
-    )
+    with conn:
+        # The title is free again after a day. The older finding keeps its id and text,
+        # because Slack messages point at it.
+        conn.execute(
+            "UPDATE findings SET content_hash=content_hash || ':' || id "
+            "WHERE content_hash=? AND created_at<=?",
+            (h, cutoff),
+        )
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO findings (id,agent,category,title,detail,action,source_url,confidence,created_at,expires_at,content_hash,reasoning,from_outside) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (finding_id, agent, category, title, detail, args.get("action", ""),
+             args.get("source_url", ""), args.get("confidence", "MEDIUM"), now,
+             (datetime.now(UTC) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S"), h, reasoning,
+             1 if caller.outside_content else 0),
+        )
     if cursor.rowcount == 0:
         return {
             "content": [{
@@ -76,7 +84,6 @@ async def store_finding(args):
             }],
         }
 
-    conn.commit()
     return {
         "content": [{
             "type": "text",

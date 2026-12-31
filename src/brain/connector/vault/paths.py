@@ -10,7 +10,10 @@ is refused.
 Reading goes through ``check_readable``, which also refuses hidden files and
 folders (any part of the path that starts with a dot, asked for or real).
 
-Protected and owner-only paths can be read but never written. They are
+Protected and owner-only paths can be read but never written. The owner-only
+list a caller passes holds the layout's own paths and the ``protected_paths``
+of the settings; an entry that ends in ``/`` is a folder and covers everything
+in it. They are
 compared case-folded, so ``claude.md`` is refused whether or not the volume
 tells upper and lower case apart. Beyond the fixed list, a write is refused
 when any part of the path is one of ``INSTRUCTION_NAMES`` (files and folders
@@ -35,6 +38,7 @@ PROTECTED: tuple[str, ...] = (
     ".trash/",
 )
 OWNER_ONLY: tuple[str, ...] = owner_only_paths(DEFAULT_LAYOUT)
+ICLOUD_SUFFIX = ".icloud"  # of the hidden placeholder for a note that is only in iCloud
 INSTRUCTION_NAMES: tuple[str, ...] = (
     "CLAUDE.md",
     "CLAUDE.local.md",
@@ -96,7 +100,11 @@ def _rule_broken(relative: str, owner_only: tuple[str, ...]) -> str | None:
         elif key == folded:
             return f"{entry} is protected"
     for entry in owner_only:
-        if key == entry.casefold():
+        folded = entry.casefold()
+        if folded.endswith("/"):
+            if key == folded.rstrip("/") or key.startswith(folded):
+                return f"{entry} is owner-only"
+        elif key == folded:
             return f"{PurePosixPath(entry).name} is owner-only"
     parts = [part for part in relative.split("/") if part not in ("", ".")]
     if any(part.casefold() in _INSTRUCTION_KEYS for part in parts):

@@ -74,8 +74,12 @@ def test_bad_layout_value_raises(tmp_path: Path, value: str) -> None:
 
 
 def test_owner_only_paths_follow_the_daily_notes_dir() -> None:
-    assert owner_only_paths(VaultLayout()) == ("01 - Daily Notes/Action Queue.md",)
-    assert owner_only_paths(VaultLayout(daily_notes_dir="Journal")) == ("Journal/Action Queue.md",)
+    template = "11 - Templates/Daily Note.md"
+    assert owner_only_paths(VaultLayout()) == ("01 - Daily Notes/Action Queue.md", template)
+    assert owner_only_paths(VaultLayout(daily_notes_dir="Journal")) == (
+        "Journal/Action Queue.md",
+        template,
+    )
 
 
 NFD_DIR = unicodedata.normalize("NFD", "Tägliche Notizen")
@@ -96,7 +100,7 @@ def test_values_are_normalised(tmp_path: Path, typed: str, canonical: str) -> No
     layout = load_layout(_profile(tmp_path, f'notes:\n  daily_notes_dir: "{typed}"\n'))
 
     assert layout.daily_notes_dir == canonical
-    assert owner_only_paths(layout) == (f"{canonical}/Action Queue.md",)
+    assert owner_only_paths(layout)[0] == f"{canonical}/Action Queue.md"
 
 
 @pytest.mark.parametrize("value", [".", "./", "a/..", "//"])

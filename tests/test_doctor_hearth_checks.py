@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 
 def _iso_utc(minutes_ago: float) -> str:
@@ -110,6 +113,65 @@ def test_backup_freshness_stale_stamp_warns(isolated_db, monkeypatch):
     issues = checks.check_backup_freshness(None, Path("."))
     assert len(issues) == 1
     assert "stale" in issues[0].message
+
+
+def _stamp(name: str, minutes: float) -> None:
+    from src.orchestrator import config
+
+    path = Path(config.MEMORY_DB_PATH).parent / name
+    path.write_text(_iso_utc(minutes) + "Z\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+@pytest.mark.parametrize(
+    "stopped, other", [("offsite", "local"), ("local", "offsite")], ids=["offsite", "local"]
+)
+def test_one_backup_cannot_hide_that_the_other_one_stopped(
+    isolated_db, monkeypatch, stopped, other
+):
+    from src.brain.doctor import checks
+
+    _stamp(f"{stopped}-backup.stamp", 37 * 60)
+    _stamp(f"{other}-backup.stamp", 60)
+    monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", "1")
+
+    [issue] = checks.check_backup_freshness(None, Path("."))
+    assert f"{stopped}-backup.stamp" in issue.file and "stale" in issue.message
+
+
+def test_an_off_machine_backup_that_never_ran_is_reported_when_it_is_expected(
+    isolated_db, monkeypatch
+):
+    from src.brain.doctor import checks
+
+    _stamp("local-backup.stamp", 60)
+    monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", "1")
+    assert checks.check_backup_freshness(None, Path(".")) == []
+
+    monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", "offsite")
+    [issue] = checks.check_backup_freshness(None, Path("."))
+    assert "offsite-backup.stamp" in issue.file and "missing" in issue.message
+
+
+@pytest.mark.parametrize("value, problems", [("1", 0), ("offsite", 0), ("yes", 1)])
+def test_only_known_values_are_accepted(monkeypatch, value, problems):
+    from src.brain.doctor import checks
+
+    monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", value)
+    found = checks.check_scheduler_configuration(SimpleNamespace(modes={}), Path("."))
+    assert len([issue for issue in found if "BRAIN_BACKUP_EXPECTED" in issue.message]) == problems
+
+
+def test_a_stamp_of_an_older_version_counts_only_until_the_first_new_one(isolated_db, monkeypatch):
+    from src.brain.doctor import checks
+
+    monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", "1")
+    _stamp("backup-success.stamp", 60)
+    assert checks.check_backup_freshness(None, Path(".")) == []
+
+    _stamp("backup-success.stamp", 37 * 60)
+    _stamp("local-backup.stamp", 60)
+    assert checks.check_backup_freshness(None, Path(".")) == []
 
 
 def test_backup_freshness_rejects_unsafe_or_malformed_stamp(

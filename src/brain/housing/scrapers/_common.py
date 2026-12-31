@@ -14,6 +14,11 @@ HEADERS = {
 }
 
 
+def layout_error(what: str) -> RuntimeError:
+    """The page is not the one this scraper knows, so an empty result would be a guess."""
+    return RuntimeError(f"page layout not recognised: {what}")
+
+
 def client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         headers=HEADERS, timeout=20, follow_redirects=False, trust_env=False

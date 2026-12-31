@@ -115,3 +115,24 @@ def test_bridge_preserves_success_status(monkeypatch):
     assert _run_handler(monkeypatch, "plain text") == {
         "is_error": False, "content": [{"type": "text", "text": "plain text"}],
     }
+
+
+@pytest.mark.parametrize("switch, tool", [("BRAIN_FOLLOWUPS", "follow_ups_list"), ("BRAIN_MEDIA", "draw_chart")])
+def test_a_feature_that_is_off_is_off_for_other_programs_too(monkeypatch, capsys, isolated_db, switch, tool):
+    import json
+    import sys
+
+    from src.brain.mcp import pi_bridge
+
+    def listed() -> dict:
+        monkeypatch.setattr(sys, "argv", ["pi_bridge", "list"])
+        pi_bridge.main()
+        return {spec["name"]: spec.get("switched_off", False) for spec in json.loads(capsys.readouterr().out)}
+
+    call = {"name": tool, "allowed": [tool], "arguments": {}, "caller_context": _CALLER_CONTEXT}
+    monkeypatch.delenv(switch, raising=False)
+    assert listed()[tool] is False
+    monkeypatch.setenv(switch, "off")
+    assert [name for name, off in listed().items() if off and name == tool] == [tool]
+    result = asyncio.run(_call(call))
+    assert result["is_error"] is True and f"({switch}=0)" in result["content"][0]["text"]

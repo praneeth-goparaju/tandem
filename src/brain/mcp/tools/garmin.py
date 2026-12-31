@@ -37,6 +37,11 @@ _TREND_METRICS = (
     "hydration_ml", "weight_kg", "bmi", "body_fat_pct",
 )
 
+# Counted in steps, seconds or millilitres, where a decimal says nothing. Every other average keeps one.
+_WHOLE_UNITS = frozenset(
+    metric for metric in _TREND_METRICS if metric in ("steps", "hydration_ml") or metric.endswith("_seconds")
+)
+
 _FRESHNESS_LIMIT_HOURS = 36
 _MAX_LATEST_DATA_AGE_DAYS = 2
 
@@ -268,7 +273,7 @@ async def garmin_trends(args):
     for metric in _TREND_METRICS:
         values = [r[metric] for r in rows if r[metric] is not None]
         out[metric] = {
-            "avg": round(sum(values) / len(values)) if values else None,
+            "avg": round(sum(values) / len(values), 0 if metric in _WHOLE_UNITS else 1) if values else None,
             "min": min(values) if values else None,
             "max": max(values) if values else None,
             "days_missing": days - len(values),

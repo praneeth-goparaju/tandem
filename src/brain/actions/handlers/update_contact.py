@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
-from src.brain.actions.handlers.create_contact import _escape_vcard_value
 from src.brain.actions.outcomes import (
     failure_from_exception,
     is_retryable_http_status,
@@ -12,71 +12,81 @@ from src.brain.actions.outcomes import (
 from src.brain.mcp.tools._icloud import assert_icloud_host
 
 
+def _text(value: Any) -> str:
+    """Plain text for a card field; ``vobject`` escapes it when the card is written."""
+    return str(value).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _digits(number: str) -> str:
+    return "".join(char for char in number if char.isdigit() or char == "+")
+
+
+def _add_missing(vcard, field: str, values: list[Any], same: Callable[[str], str]) -> None:
+    """Add the values the card does not hold yet; ``same`` makes two spellings equal."""
+    held = {same(str(each.value).strip()) for each in vcard.contents.get(field, [])}
+    for value in map(_text, values):
+        if same(value.strip()) not in held:
+            vcard.add(field).value = value
+            held.add(same(value.strip()))
+
+
 def _patch_vcard(vcard, payload: dict[str, Any]):
     import vobject
 
     if "full_name" in payload:
-        fn_value = _escape_vcard_value(payload["full_name"])
+        fn_value = _text(payload["full_name"])
         if hasattr(vcard, "fn"):
             vcard.fn.value = fn_value
         else:
             vcard.add("fn").value = fn_value
 
     if "family_name" in payload or "given_name" in payload:
-        family_in = payload.get("family_name")
-        given_in = payload.get("given_name")
-        if hasattr(vcard, "n") and vcard.n.value is not None:
-            n = vcard.n.value
-            family = family_in if family_in is not None else getattr(n, "family", "") or ""
-            given = given_in if given_in is not None else getattr(n, "given", "") or ""
-        else:
-            family = family_in or ""
-            given = given_in or ""
-        n_obj = vobject.vcard.Name(
-            family=_escape_vcard_value(family),
-            given=_escape_vcard_value(given),
-        )
-        if hasattr(vcard, "n"):
-            vcard.n.value = n_obj
-        else:
-            vcard.add("n").value = n_obj
+        if not hasattr(vcard, "n") or vcard.n.value is None:
+            if not hasattr(vcard, "n"):
+                vcard.add("n")
+            vcard.n.value = vobject.vcard.Name()
+        # Changed in place, so the middle name, prefix and suffix stay.
+        for key, part in (("family_name", "family"), ("given_name", "given")):
+            if payload.get(key) is not None:
+                setattr(vcard.n.value, part, _text(payload[key]))
 
     if "set_emails" in payload:
         for e in list(getattr(vcard, "email_list", [])):
             vcard.remove(e)
         for value in payload["set_emails"]:
-            vcard.add("email").value = _escape_vcard_value(value)
+            vcard.add("email").value = _text(value)
     elif "add_emails" in payload:
-        for value in payload["add_emails"]:
-            vcard.add("email").value = _escape_vcard_value(value)
+        _add_missing(vcard, "email", payload["add_emails"], str.casefold)
 
     if "set_tels" in payload:
         for t in list(getattr(vcard, "tel_list", [])):
             vcard.remove(t)
         for value in payload["set_tels"]:
-            vcard.add("tel").value = _escape_vcard_value(value)
+            vcard.add("tel").value = _text(value)
     elif "add_tels" in payload:
-        for value in payload["add_tels"]:
-            vcard.add("tel").value = _escape_vcard_value(value)
+        _add_missing(vcard, "tel", payload["add_tels"], _digits)
 
     for field in ("org", "title"):
         if field in payload:
-            value = _escape_vcard_value(payload[field])
+            # A company is a list of parts (company, department), a title is one text.
+            value = [_text(payload[field])] if field == "org" else _text(payload[field])
             if hasattr(vcard, field):
                 getattr(vcard, field).value = value
             else:
                 vcard.add(field).value = value
 
     if "note" in payload:
-        note_value = _escape_vcard_value(payload["note"])
+        note_value = _text(payload["note"])
         if hasattr(vcard, "note"):
             vcard.note.value = note_value
         else:
             vcard.add("note").value = note_value
     elif "note_append" in payload:
         existing = vcard.note.value if hasattr(vcard, "note") else ""
-        appended = _escape_vcard_value(payload["note_append"])
-        new = (existing + ("\n" if existing else "") + appended).strip()
+        appended = _text(payload["note_append"])
+        # A second try after a lost answer finds the text already there.
+        there = f"\n{existing}".endswith(f"\n{appended.strip()}")
+        new = existing if there else (existing + ("\n" if existing else "") + appended).strip()
         if hasattr(vcard, "note"):
             vcard.note.value = new
         else:

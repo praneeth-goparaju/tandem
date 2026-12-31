@@ -252,7 +252,14 @@ def _local_timestamp(gmt_iso: str | None, offset_minutes: int | None) -> str | N
         return None
 
 
-def _fetch_day(garmin, day: str) -> dict[str, Any] | None:
+def _kilograms(grams: float | None) -> float | None:
+    """Garmin's body composition is in grams."""
+    return None if grams is None else grams / 1000
+
+
+def _fetch_day(
+    garmin, day: str, errors: list[str] | None = None
+) -> dict[str, Any] | None:
     failures = 0
 
     def fetch(label: str, fn, default):
@@ -262,6 +269,8 @@ def _fetch_day(garmin, day: str) -> dict[str, Any] | None:
         except Exception as exc:  # noqa: BLE001
             failures += 1
             log.warning("garmin-sync: %s endpoint failed for %s: %s", label, day, exc)
+            if errors is not None:
+                errors.append(f"{day} {label}: {type(exc).__name__}")
             return default
 
     summary = fetch("summary", lambda: garmin.get_user_summary(day) or {}, None)
@@ -372,12 +381,14 @@ def _fetch_day(garmin, day: str) -> dict[str, Any] | None:
         "chronic_training_load": acute.get("dailyTrainingLoadChronic"),
         "hydration_ml": (hydration or {}).get("valueInML"),
         "hydration_goal_ml": (hydration or {}).get("goalInML"),
-        "weight_kg": body_avg.get("weight"),
+        "weight_kg": _kilograms(body_avg.get("weight")),
         "bmi": body_avg.get("bmi"),
         "body_fat_pct": body_avg.get("bodyFat"),
         "body_water_pct": body_avg.get("bodyWater"),
-        "muscle_mass_kg": body_avg.get("muscleMass"),
-        "health_details": json.dumps({
+        "muscle_mass_kg": _kilograms(body_avg.get("muscleMass")),
+        # An endpoint that failed gave None. It is left out, so ``_upsert`` keeps what an
+        # earlier run stored for it.
+        "health_details": json.dumps({name: value for name, value in {
             "heart_rates": heart_rates,
             "stress": stress_detail,
             "body_battery": body_battery,
@@ -392,7 +403,7 @@ def _fetch_day(garmin, day: str) -> dict[str, Any] | None:
             "floors": floors,
             "hydration": hydration,
             "body_composition": body_composition,
-        }),
+        }.items() if value is not None}),
         "activities": json.dumps([
             {
                 "id": a.get("activityId"),
@@ -437,6 +448,12 @@ def _upsert(row: dict[str, Any]) -> None:
     from src.db import get_db, utcnow
 
     conn = get_db()
+    stored = conn.execute(
+        "SELECT health_details FROM garmin_days WHERE date = ?", (row["date"],)
+    ).fetchone()
+    if stored and stored[0]:
+        details = {**json.loads(stored[0]), **json.loads(row["health_details"])}
+        row = {**row, "health_details": json.dumps(details)}
     conn.execute(
         """INSERT INTO garmin_days (date, steps, resting_hr, sleep_seconds,
              sleep_score, deep_sleep_seconds, light_sleep_seconds,
@@ -546,8 +563,13 @@ def run_once(
     days_back: int = DAYS_BACK,
     today: str | None = None,
     include_today: bool = False,
+    errors: list[str] | None = None,
 ) -> dict[str, int]:
-    """One sync pass. Returns {"days_synced": n, "fetch_errors": m}.
+    """One sync pass. Returns ``days_synced``, ``fetch_errors`` (days that failed as a
+    whole) and ``failed_requests`` (every single request that failed).
+
+    ``errors`` collects one line for each request that failed: the day, what was
+    asked for and the type of the error, never its text.
 
     Raises on login/client construction failure (the scheduler wrapper logs
     and skips the success stamp); per-day failures only log.
@@ -561,13 +583,14 @@ def run_once(
 
     days_synced = 0
     fetch_errors = 0
+    failed: list[str] = []
     # The scheduled 07:00 sync passes include_today, because last night's sleep
     # is filed under today's date; without it the window starts at yesterday.
     offsets = range(0, days_back) if include_today else range(1, days_back + 1)
     for offset in offsets:
         day = (anchor - timedelta(days=offset)).isoformat()
         try:
-            row = _fetch_day(garmin, day)
+            row = _fetch_day(garmin, day, failed)
         except Exception as e:  # noqa: BLE001
             log.warning("garmin-sync: fetch failed for %s: %s", day, e)
             fetch_errors += 1
@@ -577,24 +600,32 @@ def run_once(
         _upsert(row)
         days_synced += 1
 
+    if errors is not None:
+        errors.extend(failed)
     if fetch_errors and days_synced == 0:
         raise RuntimeError(
             f"garmin-sync: all {fetch_errors} day(s) failed to fetch — "
             "treating as an outage, not an empty week"
         )
-    log.info("garmin-sync: synced %d day(s)", days_synced)
-    return {"days_synced": days_synced, "fetch_errors": fetch_errors}
+    log.info("garmin-sync: synced %d day(s), %d request(s) failed", days_synced, len(failed))
+    return {
+        "days_synced": days_synced,
+        "fetch_errors": fetch_errors,
+        "failed_requests": len(failed),
+    }
 
 
-def main() -> None:
+def sync_now(garmin=None, today: str | None = None) -> dict[str, Any]:
+    """The last seven days including today, and the stamp that says the sync worked.
+
+    Returns the counts of ``run_once``, the newest stored day and the errors.
+    """
     from src.db import get_db, utcnow
-    from src.orchestrator.config import GARMIN_ENABLED
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if not GARMIN_ENABLED:
-        print("garmin sync is off (set GARMIN_ENABLED=true to turn it on)")
-        return
-    counts = run_once(days_back=7, include_today=True)
+    errors: list[str] = []
+    counts = run_once(
+        garmin=garmin, days_back=DAYS_BACK, today=today, include_today=True, errors=errors
+    )
     conn = get_db()
     conn.execute(
         "INSERT INTO daemon_state(key, value) VALUES('last_garmin_sync', ?) "
@@ -602,7 +633,18 @@ def main() -> None:
         (utcnow(),),
     )
     conn.commit()
-    print(counts)
+    newest = conn.execute("SELECT MAX(date) FROM garmin_days").fetchone()[0]
+    return {**counts, "newest_data_date": newest, "errors": errors}
+
+
+def main() -> None:
+    from src.orchestrator.config import GARMIN_ENABLED
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not GARMIN_ENABLED:
+        print("garmin sync is off (set GARMIN_ENABLED=true to turn it on)")
+        return
+    print(sync_now())
 
 
 if __name__ == "__main__":

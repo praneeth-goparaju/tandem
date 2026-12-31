@@ -1,8 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import re
+import time
+from pathlib import Path
+
+from src.brain.atomic_io import atomic_write_text, read_regular_text
 from src.brain.doctor import issue_level
 
+log = logging.getLogger("brain.doctor.notify")
+
 _MAX_LINES = 15
+_REPEAT_AFTER_SECONDS = 23 * 3600.0  # less than a day, so that a daily check can repeat itself
 
 
 def format_failure_summary(results, *, limit: int = _MAX_LINES) -> str | None:
@@ -26,10 +37,33 @@ def format_failure_summary(results, *, limit: int = _MAX_LINES) -> str | None:
     return "\n".join(shown)
 
 
-async def send_failure_ping(results, notifier=None) -> bool:
+def _sent_path() -> Path:
+    from src.orchestrator import config
+
+    return Path(config.MEMORY_DB_PATH).parent / "doctor-pings.json"
+
+
+def _recently_sent(now: float) -> dict[str, float]:
+    try:
+        saved = json.loads(read_regular_text(_sent_path()))
+        return {key: at for key, at in saved.items() if 0 <= now - at < _REPEAT_AFTER_SECONDS}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _remember_sent(sent: dict[str, float]) -> None:
+    try:
+        atomic_write_text(_sent_path(), json.dumps(sent), mode=0o600, preserve_existing_mode=False)
+    except OSError as exc:
+        log.warning("cannot remember that the failure was posted: %s", type(exc).__name__)
+
+
+async def send_failure_ping(results, notifier=None, *, now: float | None = None) -> bool:
     """Post the failure summary to BRIEF_CHANNEL_ID. Returns True iff sent.
 
-    No-ops (False) when the channel is unset or there is nothing to report.
+    No-ops (False) when the channel is unset, there is nothing to report, Slack is
+    switched off, or the same failure was posted within the last day: launchd starts a
+    daemon that refuses to run again and again. Numbers do not make a failure a new one.
     `notifier` is injectable for tests; the default builds a SlackNotifier
     pinned to the brief channel (never an area fallback — a doctor ping on
     the wrong channel is worse than none).
@@ -43,13 +77,24 @@ async def send_failure_ping(results, notifier=None) -> bool:
     if text is None:
         return False
 
-    if notifier is None:
-        from src.brain.plugins.notifiers.slack import SlackNotifier
+    moment = time.time() if now is None else now
+    sent = _recently_sent(moment)
+    key = hashlib.sha256(re.sub(r"\d+", "#", text).encode()).hexdigest()
+    if key in sent:
+        return False
 
-        notifier = SlackNotifier(default_channel_id=channel)
+    if notifier is None:
+        from src.brain.plugins.loader import load_notifier
+
+        notifier = load_notifier(
+            {"notifier": {"type": "slack", "options": {"default_channel_id": channel}}}
+        )
 
     try:
         resp = await notifier.send(text, title="tandem doctor: failing checks")
     except Exception:  # noqa: BLE001
         return False
-    return bool(resp) and resp.get("status") == "sent"
+    if not resp or resp.get("status") != "sent":
+        return False
+    _remember_sent({**sent, key: moment})
+    return True

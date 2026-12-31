@@ -20,6 +20,18 @@ def parse_occasion_date(s: str | None) -> tuple[int | None, int, int] | None:
     return None
 
 
+def is_real_day(s: str | None) -> bool:
+    parsed = parse_occasion_date(s)
+    if not parsed:
+        return False
+    year, month, day = parsed
+    try:
+        date(year or 2000, month, day)
+    except ValueError:
+        return False
+    return True
+
+
 def _safe_date(year: int, month: int, day: int) -> date:
     try:
         return date(year, month, day)
@@ -52,12 +64,15 @@ def _festival_next(fest, today: date) -> date | None:
     return min(upcoming) if upcoming else None
 
 
-def window_hits(people, festivals, today: date, days: int) -> list[dict]:
+def window_hits(
+    people, festivals, today: date, days: int, *, problems: list[str] | None = None,
+) -> list[dict]:
     """All occasions for in-scope people falling within [today, today+days].
 
     `people` is an iterable of Person, `festivals` a dict[str, Festival].
     Returns dicts {person_id, person_name, occasion, date, days_out}, soonest
-    first. `occasion` is 'birthday' / 'anniversary' / a festival id.
+    first. `occasion` is 'birthday' / 'anniversary' / a festival id. An entry
+    whose date is not a real day is left out and described in `problems`.
     """
     horizon = today + timedelta(days=days)
     hits: list[dict] = []
@@ -78,10 +93,14 @@ def window_hits(people, festivals, today: date, days: int) -> list[dict]:
         if not getattr(p, "in_scope", True):
             continue
         occ = p.occasions
-        if occ.birthday.enabled and occ.birthday.date:
-            _add(p, "birthday", next_occurrence(occ.birthday.date, today))
-        if occ.anniversary.enabled and occ.anniversary.date:
-            _add(p, "anniversary", next_occurrence(occ.anniversary.date, today))
+        for occasion in ("birthday", "anniversary"):
+            flag = getattr(occ, occasion)
+            if not (flag.enabled and flag.date):
+                continue
+            if is_real_day(flag.date):
+                _add(p, occasion, next_occurrence(flag.date, today))
+            elif problems is not None:
+                problems.append(f"{p.name}: the {occasion} {str(flag.date)[:40]!r} is not a real day")
         for fid in occ.festivals:
             fest = festivals.get(fid)
             if fest is not None:

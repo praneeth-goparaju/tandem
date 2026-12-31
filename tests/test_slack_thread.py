@@ -3,15 +3,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock
 
-import pytest
-
-from src.brain import slack_thread
 from src.brain.slack_thread import fetch_thread, format_thread_for_prompt
-
-
-@pytest.fixture(autouse=True)
-def _empty_cache(monkeypatch):
-    monkeypatch.setattr(slack_thread, "_CACHE", {})
 
 
 def _fake_client(messages):
@@ -22,28 +14,47 @@ def _fake_client(messages):
     return c
 
 
-def test_fetch_thread_returns_messages_and_caches() -> None:
-    msgs = [
-        {"user": "U1", "text": "root", "ts": "1.0"},
-        {"user": "U2", "text": "reply", "ts": "1.1", "thread_ts": "1.0"},
+def test_every_fetch_asks_slack_so_the_newest_message_is_there() -> None:
+    """Alfred asks "Which calendar?" and the owner answers 15 seconds later."""
+    thread = [{"user": "U1", "text": "Move the dentist", "ts": "1.0"}]
+    client = AsyncMock()
+    client.conversations_replies = AsyncMock(
+        side_effect=lambda **_: {"ok": True, "messages": list(thread)}
+    )
+
+    assert len(asyncio.run(fetch_thread(client, "C1", "1.0"))) == 1
+    thread += [{"bot_id": "B1", "text": "Which calendar?", "ts": "1.1"},
+               {"user": "U1", "text": "Home", "ts": "1.2"}]
+    assert [m["text"] for m in asyncio.run(fetch_thread(client, "C1", "1.0"))][-2:] == [
+        "Which calendar?", "Home",
     ]
-    client = _fake_client(msgs)
-
-    out1 = asyncio.run(fetch_thread(client, "C1", "1.0"))
-    out2 = asyncio.run(fetch_thread(client, "C1", "1.0"))
-
-    assert out1 == msgs
-    assert out2 == msgs
-    client.conversations_replies.assert_awaited_once()
 
 
-def test_fetch_thread_bypasses_cache_after_ttl() -> None:
-    client = _fake_client([{"user": "U", "text": "x", "ts": "2.0"}])
+def _long_thread_client(count: int, *, page: int = 40, fails_at: int | None = None):
+    messages = [{"user": "U1", "text": str(n), "ts": f"1.{n:03d}"} for n in range(count)]
 
-    asyncio.run(fetch_thread(client, "C", "2.0", ttl=0))
-    asyncio.run(fetch_thread(client, "C", "2.0", ttl=0))
+    async def replies(*, channel, ts, limit, cursor=None):
+        start = int(cursor or 0)
+        if fails_at is not None and start >= fails_at:
+            raise TimeoutError("slow")
+        end = start + min(page, limit)
+        following = str(end) if end < count else ""
+        return {"ok": True, "messages": messages[start:end],
+                "response_metadata": {"next_cursor": following}}
 
-    assert client.conversations_replies.await_count == 2
+    client = AsyncMock()
+    client.conversations_replies = replies
+    return client
+
+
+def test_a_long_thread_keeps_its_first_message_and_the_newest() -> None:
+    out = asyncio.run(fetch_thread(_long_thread_client(130), "C1", "1.0", limit=50))
+    assert [m["text"] for m in out] == ["0", *map(str, range(81, 130))]
+
+
+def test_a_thread_that_cannot_be_read_to_its_end_is_not_shown_as_whole() -> None:
+    out = asyncio.run(fetch_thread(_long_thread_client(130, fails_at=80), "C1", "1.0", limit=50))
+    assert out == []
 
 
 def test_fetch_thread_returns_empty_on_api_error() -> None:

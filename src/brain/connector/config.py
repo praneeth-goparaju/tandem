@@ -8,6 +8,8 @@ in the gitignored ``user/vault_connector.yaml``. The shipped example is
 from __future__ import annotations
 
 import os
+import posixpath
+import unicodedata
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +83,7 @@ class ConnectorConfig:
     )
     profile_path: Path | None = None
     people: tuple[Person, ...] = ()
+    protected_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # The default person follows the layout and overlay, also after dataclasses.replace.
@@ -216,6 +219,29 @@ def _redirect_uris(raw: dict[str, Any], path: Path) -> tuple[str, ...]:
     return tuple(item.strip() for item in value)
 
 
+def _protected_paths(raw: dict[str, Any], path: Path) -> tuple[str, ...]:
+    """Notes and folders (ending in ``/``) that chats may read but never write."""
+    value = raw.get("protected_paths")
+    if value is None:
+        return ()
+    refusal = (
+        f"{path}: protected_paths must be a list of notes and folders inside the vault "
+        "(no leading / and no ..); end a folder with /"
+    )
+    if not isinstance(value, list):
+        raise ValueError(refusal)
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(refusal)
+        text = item.strip()
+        tidy = unicodedata.normalize("NFC", posixpath.normpath(text))
+        if tidy == "." or tidy.startswith("/") or ".." in tidy.split("/"):
+            raise ValueError(refusal)
+        cleaned.append(tidy + "/" if text.endswith("/") else tidy)
+    return tuple(dict.fromkeys(cleaned))
+
+
 def _private_dir(directory: Path) -> Path:
     directory.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
     os.chmod(directory, _PRIVATE_DIR_MODE)
@@ -293,4 +319,5 @@ def load_config(
         instructions_overlay=root_person(people).instructions_overlay,
         profile_path=user_dir() / PROFILE_NAME,
         people=people,
+        protected_paths=_protected_paths(raw, path),
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -101,17 +102,40 @@ def _check_place(place: str, cards: list[Card]) -> str | None:
     return None
 
 
-def _screen(card: Card) -> tuple[Card, list[str]]:
-    from dataclasses import replace
+def _check_approvals(place: str, cards: list[Card]) -> str | None:
+    """Why an approval cannot be a button on its card; the card's text may say to tap it."""
+    for number, card in enumerate(cards, start=1):
+        item = get_follow_up(card.follow_up_id.upper()) if card.follow_up_id else None
+        own = json.loads((item or {}).get("action_ids") or "[]")
+        for action_id, _label in card.approvals:
+            row = queue.get(action_id)
+            where = f"card {number}: approval {_bracket(action_id)}"
+            if row is None or row["status"] != "pending":
+                return f"{where} is not pending any more; leave it off the card"
+            if row["origin_area"] == card.area or (place == "private" and action_id in own):
+                continue
+            if action_id in own:
+                return (
+                    f"{where} was made by a private run, so it is approved in the private channel; "
+                    "leave it off the shared card and do not ask for a tap there"
+                )
+            return f"{where} belongs neither to the card's area nor to its follow-up; leave it off the card"
+    return None
 
-    kept, dropped = [], []
-    for action_id, label in card.approvals:
-        row = queue.get(action_id)
-        if row is not None and row["status"] == "pending" and row["origin_area"] == card.area:
-            kept.append((action_id, label))
-        else:
-            dropped.append(action_id)
-    return replace(card, approvals=tuple(kept)), dropped
+
+async def _deliver_reviews(cards: list[Card], agent: str) -> str | None:
+    """Only an action whose exact review was delivered can be approved with a button."""
+    from src.brain.mcp.tools.actions import _ensure_scheduled_review
+
+    for number, card in enumerate(cards, start=1):
+        for action_id, _label in card.approvals:
+            area = (queue.get(action_id) or {}).get("origin_area") or card.area
+            if await _ensure_scheduled_review(action_id, area, agent):
+                return (
+                    f"card {number}: the review of {_bracket(action_id)} could not be delivered; "
+                    "leave this approval off the card"
+                )
+    return None
 
 
 def _plain(card: Card) -> str:
@@ -135,13 +159,16 @@ def _preview(cards: list[Card]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-async def _post_card(notifier: Any, card: Card, *, place: str, channel: str, chat_agent: str, agent: str) -> str | None:
+async def _post_card(
+    notifier: Any, card: Card, *, place: str, channel: str, chat_agent: str, agent: str,
+) -> tuple[bool, str | None]:
+    """Post one card; return whether its message is in the channel, and what is missing."""
     metadata = {"event_type": MORNING_MESSAGE_EVENT, "event_payload": {"agent": agent, "area": card.area or chat_agent}}
     summary_ts = await notifier.post_blocks(
         channel=channel, text=_plain(card), blocks=summary_blocks(card, status="open"), metadata=metadata,
     )
     if not summary_ts:
-        return "the message was not posted"
+        return False, "the message was not posted"
     record_notification(
         agent=agent, area=card.area or chat_agent, title="(morning)", message=summary_text(card),
         status="sent", signal_ts=summary_ts, finding_id=None, group_id=channel,
@@ -150,19 +177,26 @@ async def _post_card(notifier: Any, card: Card, *, place: str, channel: str, cha
         place=place, channel=channel, summary_ts=summary_ts, detail_ts="", area=card.area or chat_agent,
         follow_up_id=card.follow_up_id.upper() if card.follow_up_id else None, card=card_to_json(card),
     )
-    detail_ts = await notifier.post_blocks(
-        channel=channel, text=card.detail.heading or _plain(card),
-        blocks=detail_blocks(card, card_id=card_id, status="open"), thread_ts=summary_ts, metadata=metadata,
-    )
+    detail_ts = None
+    for _attempt in range(2):
+        detail_ts = await notifier.post_blocks(
+            channel=channel, text=card.detail.heading or _plain(card),
+            blocks=detail_blocks(card, card_id=card_id, status="open"), thread_ts=summary_ts, metadata=metadata,
+        )
+        if detail_ts:
+            break
     if not detail_ts:
-        return "the detail reply was not posted"
+        return True, (
+            "the message is already in the channel, but its thread reply with the details and "
+            "buttons is missing; do not post it again"
+        )
     set_card_detail_ts(card_id, detail_ts)
     if card.media_ids:
         await notifier.post_media(
             list(card.media_ids), channel=channel, thread_ts=summary_ts, title=card.title,
             area=card.area, agent=agent, place=place,
         )
-    return None
+    return True, None
 
 
 @brain_tool(
@@ -245,22 +279,13 @@ async def send_morning_cards(args):
                 raise ValueError(f"card {number}: {exc}") from exc
     except ValueError as exc:
         return _err(f"{exc}; nothing was sent")
-    refusal = _check_place(place, cards)
+    refusal = _check_place(place, cards) or _check_approvals(place, cards)
     if refusal:
         return _err(f"{refusal}; nothing was sent")
     chat_agent = _chat_agent(place)
     channel = _channel_for_place(place)
     if chat_agent is None or channel is None:
         return _err(f"no chat agent with a Slack channel is configured for the {place} place")
-    dropped: list[str] = []
-    screened = []
-    for card in cards:
-        kept, lost = _screen(card)
-        screened.append(kept)
-        dropped += lost
-    dropped_note = (
-        "\nDropped approval ids (not pending, or from another area): " + ", ".join(dropped) if dropped else ""
-    )
     if place == "private":
         overview = replace(overview, detail=replace(
             overview.detail, bullets=(*await _today_agenda(), *overview.detail.bullets),
@@ -269,21 +294,28 @@ async def send_morning_cards(args):
         from src.orchestrator.config import MEMORY_DB_PATH
 
         path = Path(MEMORY_DB_PATH).parent / f"morning-{place}.md"
-        atomic_write_text(path, _preview([overview, *screened]))
-        return _ok(f"Verification run: nothing was sent. Wrote {len(screened)} cards to {path}.{dropped_note}")
+        atomic_write_text(path, _preview([overview, *cards]))
+        return _ok(f"Verification run: nothing was sent. Wrote {len(cards)} cards to {path}.")
 
     from src.brain.mcp._common import notifier
 
     slack = notifier()
-    failed = []
-    for number, card in enumerate([overview, *screened]):
-        error = await _post_card(slack, card, place=place, channel=channel, chat_agent=chat_agent, agent=caller.agent)
-        if error:
-            failed.append(f"{'overview' if number == 0 else f'card {number}'}: {error}")
-            if number == 0:
-                return _err(f"the {place} overview was not posted ({error}); nothing else was sent")
-    failed_note = "\nNot posted: " + "; ".join(failed) if failed else ""
-    return _ok(f"Posted the {place} morning: the overview and {len(screened) - len(failed)} cards.{failed_note}{dropped_note}")
+    refusal = await _deliver_reviews(cards, caller.agent)
+    if refusal:
+        return _err(f"{refusal}; nothing was sent")
+    problems = []
+    missing = 0
+    for number, card in enumerate([overview, *cards]):
+        is_posted, problem = await _post_card(
+            slack, card, place=place, channel=channel, chat_agent=chat_agent, agent=caller.agent,
+        )
+        if number == 0 and not is_posted:
+            return _err(f"the {place} overview was not posted ({problem}); nothing else was sent")
+        missing += not is_posted
+        if problem:
+            problems.append(f"{'overview' if number == 0 else f'card {number}'}: {problem}")
+    note = "\nNot complete: " + "; ".join(problems) if problems else ""
+    return _ok(f"Posted the {place} morning: the overview and {len(cards) - missing} cards.{note}")
 
 
 HANDLED_DAYS = 14

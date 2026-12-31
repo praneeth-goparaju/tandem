@@ -9,6 +9,7 @@ import ssl
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from src.brain.mcp.tools._html_text import html_to_text
 from src.brain.mcp.tools._icloud import (
     imap_session,
 )
@@ -66,15 +67,15 @@ def extract_text_body(msg: email.message.Message) -> str:
         if plain:
             return "\n".join(plain).strip()
         if html:
-            stripped = re.sub(r"<[^>]+>", " ", "\n".join(html))
-            return re.sub(r"\s+", " ", stripped).strip()
+            return html_to_text("\n".join(html))
         return ""
     payload = _decoded_payload(msg)
     charset = msg.get_content_charset() or "utf-8"
     try:
-        return payload.decode(charset, errors="replace").strip()
+        text = payload.decode(charset, errors="replace")
     except LookupError:
-        return payload.decode("utf-8", errors="replace").strip()
+        text = payload.decode("utf-8", errors="replace")
+    return html_to_text(text) if msg.get_content_type() == "text/html" else text.strip()
 
 
 def quote_lines(text: str, max_chars: int = 4000) -> str:

@@ -24,8 +24,9 @@ from pathlib import Path
 from typing import Literal
 
 from src.brain.connector.layout import DEFAULT_LAYOUT, VaultLayout
+from src.brain.connector.vault.paths import ICLOUD_SUFFIX
 from src.brain.connector.vault.read import ReadResult
-from src.brain.connector.vault.write import ICLOUD_SUFFIX, create
+from src.brain.connector.vault.write import create
 
 _DROPPED = str.maketrans("", "", ':*?"<>|')
 _SEPARATORS = str.maketrans({"/": "-", "\\": "-"})
@@ -84,11 +85,13 @@ def open_item_add(
     owner: str | None = None,
     assigned_by: str | None = None,
     layout: VaultLayout = DEFAULT_LAYOUT,
+    owner_only: tuple[str, ...] | None = None,
 ) -> ReadResult:
     """Create one note in the actions folder and return it as read back.
 
     ``owner`` and ``assigned_by`` go into the frontmatter right after
-    ``priority``; None leaves the line out.
+    ``priority``; None leaves the line out. ``owner_only`` is the list of paths no
+    chat may write, by default the one of ``layout``.
 
     Raises ``ValueError`` for an empty outcome, an unknown status, a ``waiting`` item
     without ``waiting_on`` and ``follow_up``, or more than 99 items in a day.
@@ -128,5 +131,9 @@ def open_item_add(
     if source:
         lines += ["", f"Source: {source}"]
     return create(
-        vault, f"{layout.actions_dir}/{action_id} - {name_part}.md", "\n".join(lines) + "\n", layout=layout
+        vault,
+        f"{layout.actions_dir}/{action_id} - {name_part}.md",
+        "\n".join(lines) + "\n",
+        layout=layout,
+        owner_only=owner_only,
     )

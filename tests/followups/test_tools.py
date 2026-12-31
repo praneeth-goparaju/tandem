@@ -779,3 +779,31 @@ def test_a_shared_chat_opens_only_shared_items_of_its_areas(ledger):
         call(follow_ups.follow_ups_open, {"summary": "Book the dentist", "area": "career"}, caller=SHARED_CHAT))
     added = text(call(follow_ups.follow_ups_open, {"summary": "Book the dentist", "area": "family"}, caller=SHARED_CHAT))
     assert row(added.split()[0])["place"] == "shared"
+
+
+def _written_at(folder, moment):
+    import os
+
+    for file in folder.iterdir():
+        os.utime(file, (moment.timestamp(), moment.timestamp()))
+
+
+@pytest.mark.parametrize("hours, readable", [(1, True), (5, True), (8, False)])
+def test_a_night_run_keeps_its_digest_past_midnight(ledger, monkeypatch, hours, readable):
+    """With the time zone UTC the run starts at 23:00 and may still be adding at 00:30."""
+    write_digest(ledger, "## claude_code\nOne entry", today=NOW.date())
+    collected = datetime(2026, 10, 16, 23, 0, tzinfo=UTC)
+    _written_at(ledger, collected)
+    monkeypatch.setattr(follow_ups, "_utc_now", lambda: collected + timedelta(hours=hours))
+
+    assert ("One entry" in text(call(follow_ups_digest))) is readable
+    assert ("added" in text(call(follow_ups_add, NEW_ITEM))) is readable
+
+
+def test_the_next_digest_replaces_the_one_from_before_midnight(ledger, monkeypatch):
+    write_digest(ledger, "## claude_code\nOld entry", today=NOW.date())
+    write_digest(ledger, "## claude_code\nNew entry", today=NOW.date() + timedelta(days=1))
+    _written_at(ledger, datetime(2026, 10, 17, 0, 5, tzinfo=UTC))
+    monkeypatch.setattr(follow_ups, "_utc_now", lambda: datetime(2026, 10, 17, 0, 10, tzinfo=UTC))
+    said = text(call(follow_ups_digest))
+    assert "New entry" in said and "Old entry" not in said

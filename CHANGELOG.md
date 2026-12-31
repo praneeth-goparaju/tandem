@@ -23,6 +23,36 @@
 - `doctor --connector` renders every person's instructions the way the connector
   does and checks every person's daily note template.
 
+Fixes from an audit of December 2026. What you may notice:
+
+- Sign-in: after five wrong codes with the right password nobody can sign in as
+  that person for up to 15 minutes. The mail login checks the server's
+  certificate.
+- Calendar: a repeating event is changed only as a whole and only when
+  `whole_series` is set. A time without an offset is local time, not UTC.
+- Vault: a search leaves out the other person's daily notes unless you name the
+  folder, and chats cannot change the daily note templates.
+- Backup: each backup has its own success stamp. The nightly one stops when most
+  notes are gone, instead of recording the loss; `--allow-mass-deletion` lets it
+  through once.
+- Tasks: a task that only looks like another one is created, with a note that
+  names the other one.
+- Findings: one with the same title is stored again after 24 hours.
+- People: a `people.yaml` that cannot be read is an error and is never
+  overwritten; impossible dates and unknown festivals are refused; two people
+  with the same name get a note each.
+- Housing: a saved search says which source could not be searched, apartments
+  are found on Kleinanzeigen, and an unknown city is refused.
+- Garmin: stored weights in grams are changed to kilograms once, at the first
+  start. An older version refuses to start with that database afterwards.
+  Averages in `garmin_trends` keep one decimal.
+- Charts: no text is cut off or printed over other text.
+- Tool gateway: a tool that changes something has more time, and a timeout says
+  that the change may have been made. Clients without approvals are not offered
+  tools that need one.
+- CI scans every commit for secrets, and `make hooks-install` adds a check of
+  the author address before a push. Run it again in an existing clone.
+
 ## Release 1: the first public release
 
 - The vault connector: a Streamable HTTP MCP server that gives the Claude app

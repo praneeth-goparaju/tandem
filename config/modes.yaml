@@ -6,7 +6,8 @@
 #   sequential — run one after another, AFTER parallel completes
 #
 # Optional:
-#   schedule   — APScheduler-compatible cron string. Omit for manual-only modes.
+#   schedule   — cron string. Omit for manual-only modes. Weekdays are 0-7 (0 and 7
+#                are Sunday, 1-5 is Monday to Friday) or names such as mon-fri.
 #
 # A mode whose last sequential agent is the private chat agent (`chat: private`,
 # here `alfred_private`) ends with a closing run: the runs before it store

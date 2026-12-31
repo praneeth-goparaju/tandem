@@ -128,16 +128,18 @@ A morning mode runs its agents one session at a time, in this order:
    notes and tools. Each stores findings and proposals. The starter kit ships
    `discovery`; a deployment adds its own areas in `user/agents/`.
 3. **Narrow service runs**, such as intake triage, when the mode lists them.
-4. **Follow-up run** (`follow_up`, in `sequential` just before the closing run):
-   collects what is new in Slack and in Claude Code transcripts and raises up to
-   five questions nobody answered, promises not kept and decisions left open
-   (see Follow-ups). It never posts.
-5. **Closing run** (`alfred_private`, the private chat agent, last in
+4. **Closing run** (`alfred_private`, the private chat agent, last in
    `sequential`): reads the morning's findings, pending proposals, changed
    files and raised follow-ups, checks across the areas, and posts one message
    to each place with `send_morning_cards`. It has no web tools. The cross-area findings and
    proposals it stores are the owner's alone, which is why it runs as the
    private chat agent: they stay in the private place.
+
+The **follow-up run** (`follow_up`) is not part of the morning: the `night` mode runs
+it alone at 23:00. It collects what is new in Slack and in Claude Code
+transcripts and raises up to five questions nobody answered, promises not kept
+and decisions left open (see Follow-ups). It never posts; the closing run puts
+what it raised into the morning cards.
 
 A mode has a closing run when its last `sequential` agent is the private chat
 agent (`chat: private`). Every other run in that cycle loses `push_notify`,
@@ -153,17 +155,20 @@ the tool refuses more than 12. The overview and each card are their own
 top-level message, and each card's detail and buttons (Done, Tomorrow, Drop,
 approvals, questions to Alfred) are in its thread. Slack threads are flat, so a
 later reply in a card's thread comes back to Alfred in that place, which reads
-that area's notes before answering. A card's approvals show only for proposals
-that are pending and were made by the card's own area. The tool refuses, and
-sends nothing, when a card's area belongs to the other place, a shared card
-carries a private follow-up, or a card's text names a follow-up id. An agent without Slack delivery, such as
+that area's notes before answering. A card's approvals must be pending proposals
+of the card's own area or, on a private card, of the card's own follow-up, and
+their exact review must have been delivered. The tool refuses, and sends nothing,
+when an approval does not fit, a card's area belongs to the other place, a shared
+card carries a private follow-up, or a card's text names a follow-up id. When only
+a thread reply fails it is tried once more; then the other cards still go out and
+the answer says which message is in the channel without its details. An agent without Slack delivery, such as
 housekeeping, belongs to the private place. Only the private chat agent may be
 granted the tool, and a chat run of that agent cannot call it. In a
 verification run (`BRAIN_VERIFY_RUN=1`) it writes `morning-<place>.md` next to
 the copied database instead of sending.
 
 Before it writes the cards, the closing run calls `night_report` (in
-`tools/follow_ups.py`): what the last night shift did and every raised
+`src/brain/mcp/tools/follow_ups.py`): what the last night shift did and every raised
 follow-up with its research and proposals, which become the follow-up cards
 and one overview line on the night's work. It also calls `handled_cards`: the cards
 the owner answered with Done or Drop in the last 14 days, and put off with
@@ -249,7 +254,8 @@ budget, stops Slack for the run, and each channel it did not finish keeps the
 window it was reading and the last message it finished in its pending cursor, so
 the next run goes on from there instead of starting over. A thread that fails is
 logged and skipped. The collector expires `open` and `raised` items first seen
-more than 14 days ago and journals `followups_collected` with the counts,
+more than 14 days ago (an item with a reminder still to come stays, and gets 14
+days again after it) and journals `followups_collected` with the counts,
 `slack_unfinished` among them. `config/followups.yaml` holds the defaults
 (`exclude_projects`, `exclude_paths`, `old_channels`, `old_channels_until`), and
 `$USER_DIR/followups.yaml` replaces any key it sets.
@@ -293,9 +299,10 @@ written; this is the form the morning message offers, because Slack threads are
 flat and the thread's parent is the summary. A reply of exactly `done` or
 `dismiss` in a thread whose parent message starts with an `F-` id closes that
 item instead; a parent that lists several ids closes the first, and the answer
-names the others. In both forms the parent has to be a bot's message (the
-listener reports it as `quoted_from_bot`, true when the parent has a `bot_id` or
-the `bot_message` subtype), and the item's place has to fit the reply's place,
+names the others. In both forms the parent has to be Alfred's own message (the
+listener reports it as `quoted_from_alfred`, after comparing the parent's
+`bot_id` and `user` with this app's own from `auth.test`; another app's message
+does not count), and the item's place has to fit the reply's place,
 taken from the channel's chat agent as dispatch takes it. A reply in the shared
 channel closes shared items only, a reply in the owner's private channel closes
 any, and a sender who may not use the place closes nothing. Every refusal, and
@@ -453,6 +460,8 @@ allows a call only when all of these hold:
   `edit_vault_file`, so the change becomes an approval card. A chat run keeps
   its direct edits after outside content, because the owner is present and the
   reply must name every changed file.
+  A smart reminder is given by the daemon at a set time, so it counts as an
+  unattended run.
 
 The web rule still applies to every run: after a web search or read, only a
 short list of tools stays available, and `Edit` and `Write` are not on it.

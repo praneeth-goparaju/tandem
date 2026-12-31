@@ -480,14 +480,14 @@ def test_handler_reports_a_concurrent_edit_as_retryable(
     from src.brain.actions.handlers import insert_vault_line
 
     target = _write_note(isolated_vault)
-    real_read = insert_vault_line.read_regular_text
+    real_read = insert_vault_line.read_regular_text_exact
 
     def read_then_human_edits(path):
         text = real_read(path)
         target.write_text(NOTE + "typed by a human meanwhile\n", encoding="utf-8")
         return text
 
-    monkeypatch.setattr(insert_vault_line, "read_regular_text", read_then_human_edits)
+    monkeypatch.setattr(insert_vault_line, "read_regular_text_exact", read_then_human_edits)
 
     result = _execute(_payload())
 
@@ -583,3 +583,36 @@ def test_type_is_registered_and_confirm_only() -> None:
         (repo_root / "config" / "risk_policy.yaml").read_text(encoding="utf-8")
     )
     assert policy["defaults"]["insert_vault_line"] == "confirm"
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_a_note_keeps_its_line_endings(tmp_path, monkeypatch, ending) -> None:
+    """A note written on Windows ends its lines with CRLF."""
+    from src.brain.actions.handlers import insert_vault_line
+    from src.orchestrator import config
+
+    monkeypatch.setattr(config, "VAULT_PATH", str(tmp_path))
+    target = tmp_path / "Register.md"
+    target.write_bytes(NOTE.replace("\n", ending).encode())
+
+    result = asyncio.run(insert_vault_line.execute(_payload()))
+
+    assert result["ok"] is True, result
+    assert target.read_bytes() == AFTER.replace("\n", ending).encode()
+
+
+def test_an_approved_edit_of_a_windows_note_can_be_carried_out(tmp_path, monkeypatch) -> None:
+    from src.brain.actions.handlers import edit_vault_file
+    from src.brain.mcp.tools.actions import _snapshot_vault_edit
+    from src.orchestrator import config
+
+    monkeypatch.setattr(config, "VAULT_PATH", str(tmp_path))
+    target = tmp_path / "Register.md"
+    target.write_bytes(NOTE.replace("\n", "\r\n").encode())
+    payload, problem = _snapshot_vault_edit("edit_vault_file", {"path": "Register.md", "new_content": AFTER})
+    assert problem is None
+
+    result = asyncio.run(edit_vault_file.execute(payload))
+
+    assert result["ok"] is True, result
+    assert target.read_bytes() == AFTER.encode()

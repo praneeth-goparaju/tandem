@@ -23,6 +23,7 @@ class ToolCaller:
     slack_channel: str | None = None
     slack_thread_ts: str | None = None
     slack_sender: str | None = None
+    approvals: bool = True  # False where nobody can approve a queued action
 
 
 _SLACK_VALUE = re.compile(r"[A-Za-z0-9.:_-]{1,64}")
@@ -51,6 +52,7 @@ def parse_caller_context(value: object) -> ToolCaller | None:
     raw_vault_paths = value.get("vault_paths")
     slack_channel, slack_thread_ts = value.get("slack_channel"), value.get("slack_thread_ts")
     slack_sender = value.get("slack_sender")
+    approvals = value.get("approvals", True)
     for slack_value in (slack_channel, slack_thread_ts, slack_sender):
         if slack_value is not None and (
             not isinstance(slack_value, str) or not _SLACK_VALUE.fullmatch(slack_value)
@@ -66,7 +68,7 @@ def parse_caller_context(value: object) -> ToolCaller | None:
         return None
     if not isinstance(is_reply, bool) or not isinstance(untrusted_input, bool):
         return None
-    if not isinstance(outside_content, bool):
+    if not isinstance(outside_content, bool) or not isinstance(approvals, bool):
         return None
     if raw_areas is not None and (not isinstance(raw_areas, list) or len(raw_areas) > 100):
         return None
@@ -117,6 +119,7 @@ def parse_caller_context(value: object) -> ToolCaller | None:
         slack_channel=slack_channel,
         slack_thread_ts=slack_thread_ts,
         slack_sender=slack_sender,
+        approvals=approvals,
     )
 
 

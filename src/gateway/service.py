@@ -7,9 +7,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Protocol
 
-from src.gateway.backend import BackendError
+from src.gateway.backend import BackendError, BackendTimeoutError
 from src.gateway.contracts import PINNED_TOOL_SCHEMAS
-from src.gateway.profiles import Profile
+from src.gateway.profiles import WRITE_TOOLS, Profile
 from src.gateway.validation import (
     SchemaValidationError,
     validate_arguments,
@@ -52,15 +52,23 @@ class ToolService:
         except SchemaValidationError as exc:
             return _tool_error(f"invalid arguments for {name}: {exc}")
 
-        result = self.backend.invoke(
-            "call",
-            {
-                "name": name,
-                "allowed": [name],
-                "caller_context": dict(self.profile.caller_context),
-                "arguments": arguments,
-            },
-        )
+        try:
+            result = self.backend.invoke(
+                "call",
+                {
+                    "name": name,
+                    "allowed": [name],
+                    "caller_context": dict(self.profile.caller_context),
+                    "arguments": arguments,
+                },
+            )
+        except BackendTimeoutError as exc:
+            if name in WRITE_TOOLS:
+                return _tool_error(
+                    f"{name} was stopped because it took too long ({exc}). It may have been done, "
+                    "in full or in part: check the result before you try again."
+                )
+            return _tool_error(f"{name} took too long ({exc}); ask for less at once.")
         if not isinstance(result, Mapping):
             raise BackendError("backend call result must be a JSON object")
         content = result.get("content")
@@ -88,7 +96,7 @@ class ToolService:
             if name in seen:
                 raise CatalogError(f"backend returned duplicate tool name: {name}")
             seen.add(name)
-            if name not in self.profile.tool_names:
+            if name not in self.profile.tool_names or raw.get("switched_off") is True:
                 continue
             if not isinstance(description, str) or not isinstance(schema, Mapping):
                 raise CatalogError(f"backend returned an invalid specification for: {name}")

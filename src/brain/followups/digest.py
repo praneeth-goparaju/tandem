@@ -4,7 +4,8 @@ import json
 import os
 import re
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from dataclasses import asdict
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ _KEEP_DIGESTS = 7
 _FOLDER_MODE = 0o700
 _FILE_MODE = 0o600
 _STATE_FILE = "state.json"
+_RUN_MAY_LAST = timedelta(hours=6)
 _DIGEST_NAME = re.compile(r"digest-\d{4}-\d{2}-\d{2}\.md")
 _INDEX_NAME = re.compile(r"index-\d{4}-\d{2}-\d{2}\.json")
 _LINE_BREAKS = re.compile(r"\r\n?|[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
@@ -25,18 +27,37 @@ _ENTRY_START = re.compile(r"\n(?=### )")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _ASSISTANTS = frozenset({"claude", "alfred"})
 _THREAD_CHARS = 100
+_MESSAGE_CHARS = 2_000
+_ASSISTANT_CHARS = 800
 
 
 def render_digest(
     entries: Sequence[Entry],
     *,
     max_bytes: int = 200_000,
-    max_message_chars: int = 2_000,
-    max_assistant_chars: int = 800,
+    max_message_chars: int = _MESSAGE_CHARS,
+    max_assistant_chars: int = _ASSISTANT_CHARS,
 ) -> str:
+    return fit_digest(
+        entries,
+        max_bytes=max_bytes,
+        max_message_chars=max_message_chars,
+        max_assistant_chars=max_assistant_chars,
+    )[0]
+
+
+def fit_digest(
+    entries: Sequence[Entry],
+    *,
+    max_bytes: int = 200_000,
+    max_message_chars: int = _MESSAGE_CHARS,
+    max_assistant_chars: int = _ASSISTANT_CHARS,
+) -> tuple[str, list[Entry]]:
+    """The newest entries as text, and the older ones that did not fit."""
     blocks: list[str] = []
     size = 0
-    for entry in sorted(entries, key=lambda item: _moment(item.when), reverse=True):
+    newest_first = sorted(entries, key=lambda item: _moment(item.when), reverse=True)
+    for entry in newest_first:
         limit = max_assistant_chars if entry.who in _ASSISTANTS else max_message_chars
         block = _block(entry, limit)
         added = len(block.encode("utf-8")) + (1 if blocks else 0)
@@ -44,7 +65,30 @@ def render_digest(
             break
         blocks.append(block)
         size += added
-    return "\n".join(blocks)
+    return "\n".join(blocks), newest_first[len(blocks):]
+
+
+def entry_to_keep(entry: Entry) -> dict[str, Any]:
+    """An entry for the state file: without secrets, and no longer than a digest shows it."""
+    limit = _ASSISTANT_CHARS if entry.who in _ASSISTANTS else _MESSAGE_CHARS
+    kept = asdict(entry)
+    # One character more than fits, so that the digest marks the cut.
+    kept["text"] = scrub_secrets(entry.text)[: limit + 1]
+    if entry.thread:
+        kept["thread"] = scrub_secrets(entry.thread)[:_THREAD_CHARS]
+    return kept
+
+
+def kept_entries(saved: object, *, since: datetime) -> tuple[list[Entry], int]:
+    """The entries of ``entry_to_keep`` not older than ``since``, and how many were."""
+    entries = []
+    for item in saved if isinstance(saved, list) else []:
+        try:
+            entries.append(Entry(**item))
+        except TypeError:
+            continue
+    fresh = [entry for entry in entries if _moment(entry.when) >= since]
+    return fresh, len(entries) - len(fresh)
 
 
 def split_digest(text: str, max_chars: int) -> list[str]:
@@ -65,6 +109,23 @@ def split_digest(text: str, max_chars: int) -> list[str]:
 
 def digest_path(folder: Path, day: date) -> Path:
     return folder / f"digest-{day.isoformat()}.md"
+
+
+def collection_day(folder: Path, now: datetime) -> date:
+    """The day of the digest a run is working on.
+
+    A night run may start before midnight and end after it, so yesterday's digest still
+    counts for a few hours, until a new one is there.
+    """
+    today = now.date()
+    if digest_path(folder, today).exists():
+        return today
+    yesterday = today - timedelta(days=1)
+    try:
+        age = now.timestamp() - digest_path(folder, yesterday).stat().st_mtime
+    except OSError:
+        return today
+    return yesterday if 0 <= age < _RUN_MAY_LAST.total_seconds() else today
 
 
 def write_digest(folder: Path, text: str, *, today: date) -> Path:

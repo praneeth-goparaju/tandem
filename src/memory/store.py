@@ -81,9 +81,17 @@ def intake_add(
     return intake_id
 
 
+# A promotion that failed for good no longer holds its item. Promoting it again is safe:
+# the note's name comes from the item, so a note that was already written is found.
+_UNCLAIMED = (
+    "(promotion_claim IS NULL OR promotion_claim IN "
+    "(SELECT id FROM pending_actions WHERE status IN ('failed', 'rejected', 'expired')))"
+)
+
+
 def intake_pending(limit: int = 50, *, exclude_source: str | None = None) -> list[dict]:
     cur = get_db().execute(
-        "SELECT * FROM intake WHERE status='pending' AND promotion_claim IS NULL "
+        f"SELECT * FROM intake WHERE status='pending' AND {_UNCLAIMED} "  # noqa: S608
         "AND source IS NOT ? ORDER BY ingested_at, rowid LIMIT ?",
         (exclude_source, limit),
     )
@@ -104,8 +112,8 @@ def intake_mark(
         raise ValueError(f"invalid intake status {status!r}; expected one of {INTAKE_STATUSES}")
     conn = get_db()
     cur = conn.execute(
-        "UPDATE intake SET status=?, decided_at=?, promoted_to=COALESCE(?, promoted_to) "
-        "WHERE id=? AND status='pending' AND promotion_claim IS NULL",
+        "UPDATE intake SET status=?, decided_at=?, promoted_to=COALESCE(?, promoted_to) "  # noqa: S608
+        f"WHERE id=? AND status='pending' AND {_UNCLAIMED}",
         (status, utcnow(), promoted_to, intake_id),
     )
     conn.commit()
@@ -117,8 +125,8 @@ def intake_claim_promotion(intake_id: str, claim_id: str) -> bool:
         raise ValueError("promotion claim id is required")
     conn = get_db()
     cur = conn.execute(
-        "UPDATE intake SET promotion_claim=? WHERE id=? AND status='pending' "
-        "AND (promotion_claim IS NULL OR promotion_claim=?)",
+        "UPDATE intake SET promotion_claim=? WHERE id=? AND status='pending' "  # noqa: S608
+        f"AND ({_UNCLAIMED} OR promotion_claim=?)",
         (claim_id, intake_id, claim_id),
     )
     conn.commit()

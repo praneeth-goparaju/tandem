@@ -8,6 +8,7 @@ the owner's own Claude session through `follow_ups_update`) calls
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 
@@ -23,8 +24,6 @@ def linked_reminder_ids(item: dict) -> list[str]:
     """The Apple Reminders ids of the reminders this item's proposals created."""
     raw = item.get("action_ids") or []
     if isinstance(raw, str):
-        import json
-
         try:
             raw = json.loads(raw)
         except ValueError:
@@ -40,7 +39,34 @@ def linked_reminder_ids(item: dict) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-async def _tick(reminder_id: str, follow_up_id: str) -> None:
+def smart_reminder_rationale(follow_up_id: str) -> str:
+    return f"smart reminder for {follow_up_id}"
+
+
+def smart_reminder_actions(item: dict) -> list[dict]:
+    """The queued actions of the Apple Reminders `remind_me` made for this item."""
+    rows = [queue.get(str(action_id)) for action_id in json.loads(item.get("action_ids") or "[]")]
+    return [
+        row for row in rows
+        if row is not None and row.get("type") == "create_reminder"
+        and row.get("rationale") == smart_reminder_rationale(item["id"])
+    ]
+
+
+async def drop_smart_reminders(follow_up_id: str, actions: list[dict]) -> None:
+    """Tick the Apple Reminders of these actions, because a new time replaced them."""
+    from src.db import drop_follow_up_actions
+
+    ids = [str(row["id"]) for row in actions]
+    for row in actions:
+        queue.transition_status(row["id"], "pending", "rejected", result="replaced by a new time")
+        queue.transition_status(row["id"], "approved", "failed", result="replaced by a new time")
+    for reminder_id in linked_reminder_ids({"action_ids": ids}):
+        await _tick(reminder_id, follow_up_id, why="moved to a new time")
+    drop_follow_up_actions(follow_up_id, ids)
+
+
+async def _tick(reminder_id: str, follow_up_id: str, *, why: str = "closed") -> None:
     from src.brain.mcp.caller_context import ToolCaller, caller_scope
     from src.brain.mcp.tools.actions import propose_action
 
@@ -51,7 +77,7 @@ async def _tick(reminder_id: str, follow_up_id: str) -> None:
         result = await propose_action({
             "type": "complete_reminder",
             "payload": {"id": reminder_id},
-            "rationale": f"{follow_up_id} was closed",
+            "rationale": f"{follow_up_id} was {why}",
         })
     if result.get("is_error"):
         log.warning("reminder %s for %s was not ticked: %s", reminder_id, follow_up_id, result)

@@ -59,12 +59,13 @@ def test_people_round_trip(occ_store):
     assert p.occasions.festivals == ["diwali"]
 
 
-def test_malformed_yaml_yields_empty(occ_store):
+def test_malformed_yaml_is_an_error(occ_store):
     import src.orchestrator.config as cfg
 
     cfg.OCCASIONS_PEOPLE.parent.mkdir(parents=True, exist_ok=True)
     cfg.OCCASIONS_PEOPLE.write_text("{ this: is: not: valid: yaml")
-    assert occ_store.load_people().people == []
+    with pytest.raises(occ_store.OccasionsFileError):
+        occ_store.load_people()
 
 
 def test_reminder_stamp_deduplicates_and_rejects_missing_person(occ_store):

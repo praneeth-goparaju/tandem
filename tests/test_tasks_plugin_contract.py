@@ -236,14 +236,14 @@ def test_list_completed_returns_completed_only(ar) -> None:
     assert [t["content"] for t in pending] == ["Open thing"]
 
 
-def test_dedup_and_add_fuzzy_matches_pending(isolated_db) -> None:
+def test_dedup_and_add_skips_the_same_pending_task(isolated_db) -> None:
     from src.brain.plugins.tasks._dedup import dedup_and_add
 
     fake = AsyncMock()
     fake.list_pending = AsyncMock(
-        return_value=[{"content": "Submit OpenAI Codex application", "id": "1"}]
+        return_value=[{"content": "Submit the OpenAI Codex application", "id": "1"}]
     )
-    out = asyncio.run(dedup_and_add(fake, "Apply to OpenAI Codex"))
+    out = asyncio.run(dedup_and_add(fake, "submit OpenAI Codex application"))
     assert out["deduped"] is True
     fake.add.assert_not_awaited()
 

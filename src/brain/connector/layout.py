@@ -41,8 +41,12 @@ DEFAULT_LAYOUT = VaultLayout()
 
 
 def owner_only_paths(layout: VaultLayout) -> tuple[str, ...]:
-    """Return the vault paths only the owner may write, for ``layout``."""
-    return (f"{layout.daily_notes_dir}/Action Queue.md",)
+    """Return the vault paths only the owner may write, for ``layout``.
+
+    The daily note template is one of them because its text is copied into every
+    new day, so one planted line in it would be read again each morning.
+    """
+    return (f"{layout.daily_notes_dir}/Action Queue.md", layout.template_path)
 
 
 def _checked(key: str, value: object, source: Path) -> str:

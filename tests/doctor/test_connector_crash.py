@@ -96,13 +96,29 @@ def test_report_and_exit_code_agree_on_a_crashed_check(
     def crash(cfg, root):
         raise ValueError("bad")
 
-    _only(monkeypatch, Check(name="check_crash", severity="warn", fn=crash))
+    _only(monkeypatch, Check(name="check_crash", severity="error", fn=crash))
     results, code = run_checks(Path("."), strict=False)
     print_report(results)
     out = capsys.readouterr().out
     assert code == 1
     assert "FAIL — 1 error(s), 0 warning(s)" in out
     assert "✗ check_crash (error)" in out
+
+
+def test_a_warning_check_that_crashes_stays_a_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """The daemon refuses to start after an error, and a mail server must not cause that."""
+
+    def crash(cfg, root):
+        raise ValueError("bad")
+
+    _only(monkeypatch, Check(name="check_crash", severity="warn", fn=crash))
+    results, code = run_checks(Path("."), strict=False)
+    print_report(results)
+    assert code == 0
+    assert "check_crash (warn)" in capsys.readouterr().out
+    assert run_checks(Path("."), strict=True)[1] == 1
 
 
 def test_sign_in_check_needs_none_of_the_connector_libraries(

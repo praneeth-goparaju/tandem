@@ -304,3 +304,193 @@ def test_update_with_only_none_alert_minutes_has_nothing_to_update() -> None:
 
     assert result["ok"] is False
     assert "no fields to update" in result["result"]
+
+
+_BERLIN = (
+    "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n"
+    "BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n"
+    "TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nTZNAME:CET\r\nEND:STANDARD\r\n"
+    "BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n"
+    "TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nTZNAME:CEST\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+)
+_START = "DTSTART;TZID=Europe/Berlin:20261214T090000"
+_END = "DTEND;TZID=Europe/Berlin:20261214T100000"
+_SERIES = (
+    "DTSTART;TZID=Europe/Berlin:20260903T160000",
+    "DTEND;TZID=Europe/Berlin:20260903T170000",
+    "RRULE:FREQ=WEEKLY;UNTIL=20270128T150000Z",
+    "EXDATE;TZID=Europe/Berlin:20261001T160000",
+    "EXDATE:20261224T150000Z",
+)
+
+
+def _ics(*lines: str, zone: str = _BERLIN) -> str:
+    body = "".join(f"{line}\r\n" for line in lines)
+    return (
+        f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{zone}BEGIN:VEVENT\r\nUID:u\r\nSUMMARY:Swimming\r\n"
+        f"{body}END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+
+def _updated(ics: str, payload: dict) -> tuple[dict, str | None]:
+    """The outcome of ``payload`` on the stored event ``ics``, and what was saved, if anything."""
+    event = MagicMock()
+    event.data = ics
+    with (
+        patch("src.brain.mcp.tools._icloud.caldav_client", return_value=_mock_client()),
+        patch("src.brain.actions.handlers.update_calendar_event._event_at", return_value=event),
+    ):
+        outcome = asyncio.run(execute({"event_url": _ICLOUD_URL, **payload}))
+    return outcome, event.data if event.save.called else None
+
+
+def _times(ics: str | None) -> tuple[str, str]:
+    """Start and end as ``calendar_list`` reads them, which is through icalendar."""
+    import icalendar
+
+    assert ics is not None
+    (event,) = icalendar.Calendar.from_ical(ics).walk("VEVENT")
+    return event.decoded("DTSTART").isoformat(), event.decoded("DTEND").isoformat()
+
+
+def _occurrences(ics: str | None, first: date, last: date) -> list[str]:
+    import icalendar
+    import recurring_ical_events
+
+    assert ics is not None
+    calendar = icalendar.Calendar.from_ical(ics)
+    found = recurring_ical_events.of(calendar).between(first, last)
+    return sorted(event.decoded("DTSTART").isoformat() for event in found)
+
+
+@pytest.mark.parametrize("zone", [_BERLIN, ""], ids=["with VTIMEZONE", "zone name only"])
+def test_a_moved_event_keeps_its_zone_and_shows_the_time_that_was_asked_for(zone: str) -> None:
+    outcome, saved = _updated(
+        _ics(_START, _END, zone=zone),
+        {"start": "2026-12-17T17:00:00+01:00", "end": "2026-12-17T18:30:00+01:00"},
+    )
+
+    assert outcome["ok"], outcome
+    assert _times(saved) == ("2026-12-17T17:00:00+01:00", "2026-12-17T18:30:00+01:00")
+    assert saved is not None and "DTSTART;TZID=Europe/Berlin:20261217T170000\r\n" in saved
+
+
+def test_an_unknown_zone_name_is_replaced_by_utc() -> None:
+    outcome, saved = _updated(
+        _ics("DTSTART;TZID=My Zone:20261214T090000", "DTEND;TZID=My Zone:20261214T100000", zone=""),
+        {"start": "2026-12-17T17:00:00+01:00"},
+    )
+
+    assert outcome["ok"], outcome
+    assert saved is not None and "My Zone" not in saved
+    assert _times(saved) == ("2026-12-17T16:00:00+00:00", "2026-12-17T17:00:00+00:00")
+
+
+@pytest.mark.parametrize(
+    ("lines", "start", "times"),
+    [
+        (
+            (_START, _END),
+            "2026-12-16T15:00:00+01:00",
+            ("2026-12-16T15:00:00+01:00", "2026-12-16T16:00:00+01:00"),
+        ),
+        (
+            ("DTSTART:20261214T080000Z", "DTEND:20261214T093000Z"),
+            "2026-12-16T15:00:00+01:00",
+            ("2026-12-16T14:00:00+00:00", "2026-12-16T15:30:00+00:00"),
+        ),
+        (
+            ("DTSTART;VALUE=DATE:20261214", "DTEND;VALUE=DATE:20261217"),
+            "2026-12-20",
+            ("2026-12-20", "2026-12-23"),
+        ),
+    ],
+    ids=["zone", "UTC", "all day"],
+)
+def test_a_new_start_alone_keeps_the_length(
+    lines: tuple[str, ...], start: str, times: tuple[str, str]
+) -> None:
+    outcome, saved = _updated(_ics(*lines), {"start": start})
+
+    assert outcome["ok"], outcome
+    assert _times(saved) == times
+
+
+def test_a_duration_stays_until_an_end_is_given() -> None:
+    lines = (_START, "DURATION:PT45M")
+    _, moved = _updated(_ics(*lines), {"start": "2026-12-16T15:00:00+01:00"})
+    _, ended = _updated(_ics(*lines), {"end": "2026-12-14T11:00:00+01:00"})
+
+    assert moved is not None and "DURATION:PT45M" in moved and "DTEND" not in moved
+    assert ended is not None and "DURATION" not in ended
+    assert _times(ended) == ("2026-12-14T09:00:00+01:00", "2026-12-14T11:00:00+01:00")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"end": "2026-12-14T08:00:00+01:00"},
+        {"start": "2026-12-16T15:00:00+01:00", "end": "2026-12-16T14:00:00+01:00"},
+    ],
+)
+def test_an_end_before_the_start_is_refused(payload: dict) -> None:
+    outcome, saved = _updated(_ics(_START, _END), payload)
+
+    assert not outcome["ok"] and "ends before it starts" in outcome["result"]
+    assert saved is None
+
+
+@pytest.mark.parametrize("field", ["start", "end"])
+def test_a_date_without_a_time_is_refused_for_an_event_with_a_time(field: str) -> None:
+    outcome, saved = _updated(_ics(_START, _END), {field: "2026-12-16"})
+
+    assert not outcome["ok"] and "needs a time" in outcome["result"]
+    assert saved is None
+
+
+@pytest.mark.parametrize(
+    "repeat",
+    ["RRULE:FREQ=WEEKLY", "RDATE;TZID=Europe/Berlin:20261221T090000"],
+)
+@pytest.mark.parametrize("change", [{"summary": "Diving"}, {"cancelled": True}])
+def test_a_repeating_event_is_not_changed_without_the_go_ahead(repeat: str, change: dict) -> None:
+    ics = _ics(_START, _END, repeat)
+
+    refused, untouched = _updated(ics, change)
+    outcome, saved = _updated(ics, {**change, "whole_series": True})
+
+    assert not refused["ok"] and refused["repeats"] is True
+    assert "every occurrence" in refused["result"] and untouched is None
+    assert outcome["ok"] and saved is not None
+
+
+def test_a_series_with_changed_occurrences_is_left_to_the_calendar_app() -> None:
+    single = "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:u\r\nRECURRENCE-ID;TZID=Europe/Berlin:20260910T160000"
+    ics = _ics(*_SERIES[:3], single, "DTSTART;TZID=Europe/Berlin:20260910T180000")
+
+    outcome, saved = _updated(ics, {"summary": "Diving", "whole_series": True})
+
+    assert not outcome["ok"] and "Calendar app" in outcome["result"] and "repeats" not in outcome
+    assert saved is None
+
+
+def test_a_series_cannot_be_moved_to_another_date() -> None:
+    """The date asked for is nearly always one occurrence, and the ones before it would vanish."""
+    payload = {"start": "2026-12-17T17:00:00+01:00"}
+
+    for go_ahead in ({}, {"whole_series": True}):
+        outcome, saved = _updated(_ics(*_SERIES), {**payload, **go_ahead})
+        assert not outcome["ok"] and "2026-09-03" in outcome["result"]
+        assert "repeats" not in outcome and saved is None
+
+
+def test_a_new_time_for_a_series_keeps_every_occurrence_and_every_exception() -> None:
+    before = _ics(*_SERIES)
+    outcome, saved = _updated(before, {"start": "2026-09-03T17:30:00+02:00", "whole_series": True})
+
+    assert outcome["ok"], outcome
+    span = (date(2026, 9, 1), date(2027, 3, 1))
+    old, new = _occurrences(before, *span), _occurrences(saved, *span)
+    assert [day[:10] for day in new] == [day[:10] for day in old]
+    assert {"2026-10-01", "2026-12-24"}.isdisjoint(day[:10] for day in new)
+    assert new[0] == "2026-09-03T17:30:00+02:00" and new[-1] == "2027-01-28T17:30:00+01:00"

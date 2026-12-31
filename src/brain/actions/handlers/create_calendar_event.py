@@ -10,6 +10,7 @@ from vobject.icalendar import utc as _VOBJECT_UTC
 from src.brain.actions.alarms import (
     DEFAULT_EVENT_ALERT_MINUTES,
     all_day_alarm_at,
+    localize_datetime,
     validate_alarm_minutes,
 )
 from src.brain.actions.outcomes import ambiguous_failure
@@ -27,9 +28,7 @@ def _parse_dt(s: str, all_day: bool):
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError as e:
         raise ValueError(f"bad datetime {s!r}: {e}") from e
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=_VOBJECT_UTC)
-    return dt.astimezone(UTC).replace(tzinfo=_VOBJECT_UTC)
+    return localize_datetime(dt).astimezone(UTC).replace(tzinfo=_VOBJECT_UTC)
 
 
 def alert_minutes(payload: dict[str, Any]) -> int:

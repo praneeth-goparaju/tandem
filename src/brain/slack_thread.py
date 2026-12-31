@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
 
 log = logging.getLogger("brain.slack_thread")
 
-_CACHE: dict[tuple[str, str], tuple[float, list[dict]]] = {}
-_DEFAULT_TTL = 60.0
 _DEFAULT_LIMIT = 50
+_PAGE = 200
+_MAX_PAGES = 25
 _MAX_PROMPT_CHARS = 12_000
 
 
@@ -18,36 +17,37 @@ async def fetch_thread(
     thread_ts: str,
     *,
     limit: int = _DEFAULT_LIMIT,
-    ttl: float = _DEFAULT_TTL,
 ) -> list[dict]:
-    """Return the ordered list of messages in a Slack thread.
+    """Return a Slack thread in order: its first message and the newest ones, `limit` in all.
 
-    Each message dict has at least {user, text, ts, thread_ts?}. The root
-    message is element 0. Returns [] on error (logged; never raises).
+    Each message dict has at least {user, text, ts, thread_ts?}. Slack is asked every
+    time, because the message before the one being answered may be seconds old. It gives a
+    thread from its start, so every page is read. Returns [] on error (logged; never raises).
     """
-    key = (channel, thread_ts)
-    now = time.time()
-    cached = _CACHE.get(key)
-    if cached and (now - cached[0]) < ttl:
-        return cached[1]
-
-    try:
-        resp = await client.conversations_replies(
-            channel=channel, ts=thread_ts, limit=limit
-        )
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"conversations.replies failed for {channel}/{thread_ts}: {e}")
-        return []
-
-    if not resp.get("ok"):
-        log.warning(
-            f"conversations.replies not ok for {channel}/{thread_ts}: {resp.get('error')}"
-        )
-        return []
-
-    messages = resp.get("messages", []) or []
-    _CACHE[key] = (now, messages)
-    return messages
+    messages: list[dict] = []
+    cursor: str | None = None
+    for _ in range(_MAX_PAGES):
+        try:
+            resp = await client.conversations_replies(
+                channel=channel, ts=thread_ts, limit=_PAGE, **({"cursor": cursor} if cursor else {})
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"conversations.replies failed for {channel}/{thread_ts}: {e}")
+            return []
+        if not resp.get("ok"):
+            log.warning(
+                f"conversations.replies not ok for {channel}/{thread_ts}: {resp.get('error')}"
+            )
+            return []
+        messages += resp.get("messages") or []
+        cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+        if not cursor:
+            break
+    else:
+        log.warning(f"thread {channel}/{thread_ts} is too long to read to its end")
+    if len(messages) <= limit:
+        return messages
+    return [messages[0], *messages[-(limit - 1):]]
 
 
 def format_thread_for_prompt(

@@ -99,3 +99,33 @@ def test_extra_environment_reaches_only_that_process(tmp_path, monkeypatch) -> N
 
     assert named == {"value": ""}
     assert usual == {"value": "alex-secret"}
+
+
+@pytest.mark.parametrize("timeout, expected", [(60.0, 600.0), (900.0, 900.0)])
+def test_a_long_tool_gets_its_own_time_limit(tmp_path, monkeypatch, timeout, expected) -> None:
+    from src.gateway import backend
+    from src.gateway.backend import _Completed
+
+    limits = []
+
+    def record(command, **kwargs):
+        limits.append(kwargs["timeout_seconds"])
+        return _Completed(returncode=0, stdout=b"{}")
+
+    monkeypatch.setattr(backend, "_run_bounded", record)
+    settings = BridgeSettings(directory=tmp_path, python=Path(sys.executable), timeout_seconds=timeout)
+    command = CommandBackend(settings)
+    command.invoke("call", {"name": "mail_archive_batch"})
+    command.invoke("call", {"name": "mail_search"})
+    command.invoke("list")
+    assert limits == [expected, timeout, timeout]
+
+
+def test_no_direct_action_is_stopped_before_its_own_time_limit() -> None:
+    from src.brain.actions.executor import handler_timeout
+    from src.gateway.backend import tool_time_limit
+    from src.gateway.profiles import TRUSTED_WRITE_TOOLS
+
+    default = BridgeSettings.timeout_seconds
+    for name in TRUSTED_WRITE_TOOLS:
+        assert tool_time_limit(name, default) >= handler_timeout(name) + 30, name

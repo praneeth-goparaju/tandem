@@ -1,12 +1,18 @@
 # Pre-commit hooks. Install with `make hooks-install`.
-# Three layers of guardrail against accidental secret / PII leaks:
+# Four layers of guardrail against accidental secret / PII leaks:
 #
 #   1. detect-private-key  — catches PEM private-key material
 #   2. gitleaks            — catches Slack / API / GitHub / AWS tokens
 #   3. tools/check_pii.py  — catches names + emails from a local blocklist
+#   4. tools/check_author.py — before a push: catches a private author address
+#
+# The `gitleaks` hook looks only at staged changes, so it finds nothing in a CI
+# checkout. `gitleaks-history` scans every commit; CI runs that one.
 #
 # The blocklist (tools/pii_blocklist.txt) is gitignored; generate it locally
 # from user/profile.yaml with `tools/gen_pii_blocklist.py` after install.
+
+default_install_hook_types: [pre-commit, pre-push]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -23,6 +29,11 @@ repos:
     rev: 02808f45d038526bfcceebcbf6421c1047997ff9  # v8.18.4
     hooks:
       - id: gitleaks
+      - id: gitleaks
+        alias: gitleaks-history
+        name: Secrets in every commit
+        entry: gitleaks detect --redact --verbose --source .
+        stages: [manual]
 
   - repo: local
     hooks:
@@ -31,4 +42,12 @@ repos:
         entry: python3 tools/check_pii.py
         language: system
         stages: [pre-commit]
+        pass_filenames: false
+
+      - id: check-author
+        name: Author address of the commits to push
+        entry: python3 tools/check_author.py
+        language: system
+        stages: [pre-push]
+        always_run: true
         pass_filenames: false

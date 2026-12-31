@@ -28,12 +28,13 @@ import hashlib
 import os
 import re
 import unicodedata
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from src.brain.connector.layout import DEFAULT_LAYOUT, VaultLayout, owner_only_paths
 from src.brain.connector.vault.coordination import coordinated_write
-from src.brain.connector.vault.paths import check_writable, resolve_in_vault
+from src.brain.connector.vault.paths import ICLOUD_SUFFIX, check_writable, resolve_in_vault
 from src.brain.connector.vault.read import (
     NotDownloaded,
     ReadResult,
@@ -42,7 +43,6 @@ from src.brain.connector.vault.read import (
 )
 
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-ICLOUD_SUFFIX = ".icloud"
 
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*$")
 _FENCES = ("```", "~~~")
@@ -170,10 +170,10 @@ def _add_text(note: str, text: str, heading: str | None) -> str:
 
 
 def _read_back(vault: Path, rel: str, written_hash: str) -> ReadResult:
+    """The note after a write. When Obsidian, a plugin or iCloud changed it again in the
+    meantime the write still happened, so that is marked and is not an error."""
     result = read_note(vault, rel)
-    if result.hash != written_hash:
-        raise OSError(f"{rel} changed right after it was written; read it again")
-    return result
+    return replace(result, changed_again=result.hash != written_hash)
 
 
 def append(
@@ -239,7 +239,14 @@ def _refuse_odd_name(name: str) -> None:
         raise ValueError(f"{name} does not end in .md; only notes can be created")
 
 
-def create(vault: Path, rel: str, text: str, *, layout: VaultLayout = DEFAULT_LAYOUT) -> ReadResult:
+def create(
+    vault: Path,
+    rel: str,
+    text: str,
+    *,
+    layout: VaultLayout = DEFAULT_LAYOUT,
+    owner_only: tuple[str, ...] | None = None,
+) -> ReadResult:
     """Create a new note holding ``text``.
 
     Only a Markdown note can be created: the name must end in ``.md`` and may
@@ -247,8 +254,11 @@ def create(vault: Path, rel: str, text: str, *, layout: VaultLayout = DEFAULT_LA
     fake iCloud placeholder is made. Raises ``NameExists`` when any note in the
     vault already has the name, and ``NotDownloaded`` when that note is
     offloaded to iCloud. Missing folders on the way are created.
+    ``owner_only`` is the list of paths no chat may write, by default the one
+    of ``layout``.
     """
-    path = check_writable(vault, rel, owner_only=owner_only_paths(layout))
+    refused = owner_only_paths(layout) if owner_only is None else owner_only
+    path = check_writable(vault, rel, owner_only=refused)
     if path.is_dir():
         raise IsADirectoryError(f"{rel or '.'} is a folder, not a note")
     _refuse_odd_name(PurePosixPath(_nfc(rel)).name)

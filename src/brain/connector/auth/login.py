@@ -11,6 +11,9 @@ looked at), then the sign-in request (400 when it is unknown, expired or
 used), then the password and the code. On success the browser goes back to
 the redirect address with the code; on failure the failure is recorded for
 the address and the form comes back with a plain message and status 401.
+After five wrong codes entered with the right password in 15 minutes, from
+any addresses, the person's code is not checked for a while: a right password
+then gets 429 and the time to wait, whatever the code.
 Alerts the failure makes due are sent after the response has gone out.
 Nothing ever sleeps.
 
@@ -180,16 +183,32 @@ def login_routes(
                 return _form(
                     sign_in, pending_id, _NOT_SET_UP, 401, background=_sending(throttle, alerts)
                 )
+            code_wait = math.ceil(throttle.code_wait(sign_in.person))
+            if code_wait > 0:
+                # Nothing is checked, so the answer cannot tell a right password from a wrong one.
+                _, alerts = throttle.record_failure(client)
+                minutes = math.ceil(code_wait / 60)
+                unit = "minute" if minutes == 1 else "minutes"
+                return _form(
+                    sign_in,
+                    pending_id,
+                    f"Too many wrong codes. Try again in {minutes} {unit}.",
+                    429,
+                    {"Retry-After": str(code_wait)},
+                    _sending(throttle, alerts),
+                )
             password, code = _text(form, "password"), _text(form, "totp")
             result = await anyio.to_thread.run_sync(
                 check_password_and_code, store, sign_in.person, password, code
             )
             if result != "right":
-                _, alerts = throttle.record_failure(client, only_code_wrong=result == "wrong code")
+                _, alerts = throttle.record_failure(
+                    client, only_code_wrong=result == "wrong code", person=sign_in.person
+                )
                 return _form(
                     sign_in, pending_id, _WRONG, 401, background=_sending(throttle, alerts)
                 )
-            throttle.success(client)
+            throttle.success(client, sign_in.person)
             target = provider.issue_code(pending_id)
         if target is None:
             return _page(_message(_EXPIRED), 400)

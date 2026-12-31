@@ -323,15 +323,11 @@ def test_no_global_lockout(tmp_path: Path) -> None:
     site = Site(tmp_path)
     stranger = site.browser(STRANGER_ADDR)
     pending = site.start()
+    guess = site.form(pending, password="not the password")
     for _ in range(5):
-        assert (
-            stranger.post("/login", data=site.form(pending, code=site.wrong_code())).status_code
-            == 401
-        )
+        assert stranger.post("/login", data=guess).status_code == 401
         site.ticker.now += 60
-    assert (
-        stranger.post("/login", data=site.form(pending, code=site.wrong_code())).status_code == 401
-    )
+    assert stranger.post("/login", data=guess).status_code == 401
     assert stranger.post("/login", data=site.form(pending)).status_code == 429
 
     assert site.throttle.delay_for(OWNER_ADDR) == 0
@@ -582,3 +578,72 @@ def test_a_person_without_a_password_cannot_sign_in(
     )
     assert refused.status_code == 401
     assert "The connector has no password set yet." in refused.text
+
+
+def test_wrong_codes_lock_the_persons_code_check_whatever_the_address(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    for number in range(5):
+        tried = site.browser(f"198.51.100.{number + 10}").post(
+            "/login", data=site.form(site.start(), code=site.wrong_code())
+        )
+        assert tried.status_code == 401
+        assert WRONG in tried.text
+
+    pending = site.start()
+    locked = site.browser("198.51.100.99").post("/login", data=site.form(pending))
+    assert locked.status_code == 429
+    assert "Too many wrong codes" in locked.text
+    assert int(locked.headers["retry-after"]) == 900
+    assert "location" not in locked.headers
+
+    # The same answer for a wrong password, so a stranger does not learn which one is right.
+    stranger = site.browser("198.51.100.98").post(
+        "/login", data=site.form(pending, password="not the password")
+    )
+    assert stranger.status_code == 429
+    assert stranger.text == locked.text
+    assert stranger.headers["retry-after"] == locked.headers["retry-after"]
+
+    site.ticker.now += 900
+    signed_in = site.browser("198.51.100.97").post("/login", data=site.form(site.start()))
+    assert signed_in.status_code == 302
+
+
+def test_a_sign_in_forgets_the_persons_wrong_codes(tmp_path: Path) -> None:
+    site = Site(tmp_path)
+    for number in range(4):
+        site.browser(f"198.51.100.{number + 10}").post(
+            "/login", data=site.form(site.start(), code=site.wrong_code())
+        )
+    assert site.browser().post("/login", data=site.form(site.start())).status_code == 302
+    assert site.throttle.code_wait("owner") == 0
+    site.browser("198.51.100.50").post(
+        "/login", data=site.form(site.start(), code=site.wrong_code())
+    )
+    assert site.throttle.code_wait("owner") == 0
+
+
+def test_wrong_passwords_never_lock_the_code_check() -> None:
+    throttle = Throttle(alert=lambda message: None, clock=Ticker())
+    for number in range(50):
+        throttle.record_failure(f"198.51.100.{number}", person="owner")
+    assert throttle.code_wait("owner") == 0
+
+
+def test_address_alerts_are_capped_at_three_an_hour() -> None:
+    ticker = Ticker()
+    alerts: list[str] = []
+    throttle = Throttle(alert=alerts.append, clock=ticker)
+    for network in range(300):
+        for _ in range(10):
+            ticker.now += 0.01
+            throttle.failure(f"2001:db8:{network:x}::1")
+    from_address = [message for message in alerts if " from " in message]
+    assert len(from_address) == 3
+    assert len(alerts) == 4  # plus the one alert for 50 failures from all addresses
+
+    ticker.now += 3600
+    for _ in range(10):
+        ticker.now += 0.01
+        throttle.failure("2001:db8:ffff::1")
+    assert len([message for message in alerts if " from " in message]) == 4

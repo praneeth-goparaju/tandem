@@ -65,3 +65,17 @@ def test_snooze_reopens_until_a_day(isolated_db):
     assert snooze_follow_up(item, until="2026-10-18")
     row = get_follow_up(item)
     assert (row["status"], row["last_raised"]) == ("raised", "2026-10-18")
+
+
+def test_a_night_run_adds_its_proposals_to_the_ones_already_there(isolated_db):
+    """The Apple Reminder the owner asked for stays linked, so Done still ticks it."""
+    import json
+
+    from src.db import add_follow_up_action, get_follow_up, upsert_follow_up
+
+    item = upsert_follow_up(source="alfred", ref="r-merge", asked_by="owner", place="private",
+                            summary="Pay the bill", dedupe_key="k-merge", first_seen="2026-10-16T05:00:00")
+    add_follow_up_action(item, "aaaaaaaaaaaa")
+    set_follow_up_work(item, outcome="prepared", action_ids=["bbbbbbbbbbbb", "aaaaaaaaaaaa"], night_of=NIGHT)
+    set_follow_up_work(item, outcome="found", action_ids=None, night_of=NIGHT)
+    assert json.loads(get_follow_up(item)["action_ids"]) == ["aaaaaaaaaaaa", "bbbbbbbbbbbb"]

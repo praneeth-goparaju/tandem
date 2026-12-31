@@ -122,3 +122,5 @@ So the loop is straightforward:
 ## When there are zero new listings
 
 Stay silent. Don't send "no new listings today" — that's noise. The place is for signal.
+
+A search that did not work is not zero new listings. When `process_watches` says that a search did not work, or that a source was not searched, look in `get_recent_findings(hours=168)` for a finding about the same source. If there is none, store one, category `IMPORTANT`, title "House search not working: <source>", with the reason the tool gave. {{ user.name }} would otherwise believe that nothing is for sale.

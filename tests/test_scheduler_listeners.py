@@ -78,7 +78,23 @@ def test_backup_monitor_is_scheduled_only_when_expected(monkeypatch) -> None:
     monkeypatch.delenv("BRAIN_BACKUP_EXPECTED", raising=False)
     assert scheduler.create_scheduler().get_job("backup_freshness") is None
 
-    monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", "1")
-    job = scheduler.create_scheduler().get_job("backup_freshness")
-    assert job is not None
-    assert str(job.trigger) == "cron[month='*', day='*', day_of_week='*', hour='9', minute='15']"
+    for expected in ("1", "offsite"):
+        monkeypatch.setenv("BRAIN_BACKUP_EXPECTED", expected)
+        job = scheduler.create_scheduler().get_job("backup_freshness")
+        assert job is not None, expected
+        assert str(job.trigger) == "cron[month='*', day='*', day_of_week='*', hour='9', minute='15']"
+
+
+def test_the_daemons_backup_records_why_it_failed(monkeypatch, tmp_path) -> None:
+    """The doctor and the health check read the reason from this file."""
+    from src.orchestrator import config, scheduler
+    from src.orchestrator.local_backup import last_error
+
+    database = tmp_path / "data" / "vault.db"
+    database.parent.mkdir()
+    monkeypatch.setattr(config, "VAULT_PATH", str(tmp_path / "missing-vault"))
+    monkeypatch.setattr(config, "MEMORY_DB_PATH", str(database))
+
+    asyncio.run(scheduler._run_local_backup())
+
+    assert last_error(database)

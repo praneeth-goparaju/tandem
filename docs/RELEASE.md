@@ -47,7 +47,9 @@ Run it only when all of these are true:
   The usual choice is your real name with GitHub's no-reply address for your
   account (`<id>+<login>@users.noreply.github.com`, shown under Settings,
   Emails): the commit then counts on your profile and no real inbox is
-  published.
+  published. The same address belongs in every clone of the public repository
+  (`git config user.email`); `make hooks-install` there adds a check that
+  refuses to push a commit with any other one.
 
 ## 1. Check the tools you need
 

@@ -4,14 +4,14 @@ import json
 
 from src.brain.housing import require_configured
 from src.brain.housing.models import SearchCriteria
-from src.brain.housing.search import run_search_reporting
+from src.brain.housing.search import check_area, run_search_reporting, run_watches
 from src.brain.housing.storage import (
     delete_watch,
     get_db,
     list_watches,
     save_watch,
 )
-from src.brain.mcp._common import _bracket, _wrap_external
+from src.brain.mcp._common import _bracket, _err, _wrap_external
 from src.brain.mcp.caller_context import require_current_caller
 from src.brain.mcp.tool_registry import brain_tool
 from src.brain.net_security import safe_https_url
@@ -50,9 +50,13 @@ def _listing_block(lst, *, compact: bool = False) -> str:
     return _wrap_external("\n".join(fields), source="housing/listing")
 
 
+def _failed_text(failures: dict[str, str]) -> str:
+    return ", ".join(f"{source} ({reason})" for source, reason in sorted(failures.items()))
+
+
 def _criteria_from_args(args: dict) -> SearchCriteria:
     return SearchCriteria(
-        area=args.get("area", _DEFAULT_AREA),
+        area=args.get("area") or _DEFAULT_AREA,
         max_price=args.get("max_price"),
         min_rooms=args.get("min_rooms"),
         min_sqm=args.get("min_sqm"),
@@ -85,12 +89,15 @@ def _criteria_from_args(args: dict) -> SearchCriteria:
 async def search_houses(args):
     require_configured()
     criteria = _criteria_from_args(args)
-    listings, failures = await run_search_reporting(
-        criteria,
-        sources=args.get("sources"),
-        strict_corridor=args.get("strict_corridor", True),
-    )
-    failed = ", ".join(f"{source} ({reason})" for source, reason in sorted(failures.items()))
+    try:
+        listings, failures = await run_search_reporting(
+            criteria,
+            sources=args.get("sources"),
+            strict_corridor=args.get("strict_corridor", True),
+        )
+    except ValueError as exc:
+        return _err(str(exc))
+    failed = _failed_text(failures)
     if not listings:
         if failures:
             return {"content": [{"type": "text", "text": (
@@ -135,6 +142,10 @@ async def watch_search(args):
         raise PermissionError("housing watches can change only during an authenticated reply")
     name = args["name"]
     criteria = _criteria_from_args(args)
+    try:
+        check_area(criteria.area)
+    except ValueError as exc:
+        return _err(str(exc))
     save_watch(get_db(), name, vars(criteria))
     return {"content": [{
         "type": "text",
@@ -167,30 +178,34 @@ async def list_watched_searches(args):
     name="process_watches",
     description=(
         "Run every saved housing watch: scrape sources, dedup, record per-watch "
-        "hits, and return the new listings per watch. It never posts directly; "
+        "hits, and return the new listings per watch. It names every source that "
+        "could not be searched: a search that did not work is not a result. It never posts directly; "
         "the housing agent decides which new listings are worth reporting."
     ),
     input_schema={"type": "object", "properties": {}},
 )
 async def process_watches(args):
     require_configured()
-    from src.brain.housing.search import run_watches
-
     results = await run_watches()
     if not results:
         return {"content": [{"type": "text", "text": "No watches saved — nothing to process."}]}
     lines = []
-    for watch_name, new_listings in results.items():
-        if new_listings:
+    for watch_name, run in results.items():
+        name, failed = _bracket(watch_name), _bracket(_failed_text(run.failures))
+        if not run.searched:
             lines.append(
-                f"Watch {_bracket(watch_name)}: {len(new_listings)} new listing(s) ready for review"
+                f"Watch {name}: the search did not work: {failed}. This is not a result: "
+                "say the search failed, not that nothing is new."
             )
-            for lst in new_listings:
-                lines.append(_listing_block(lst, compact=True))
+            continue
+        if run.new:
+            lines.append(f"Watch {name}: {len(run.new)} new listing(s) ready for review")
         else:
-            lines.append(
-                f"Watch {_bracket(watch_name)}: 0 new (all listings already seen in prior runs)"
-            )
+            lines.append(f"Watch {name}: 0 new (all listings that were found were seen in prior runs)")
+        if run.failures:
+            lines.append(f"Not searched, so new listings there are missing: {failed}.")
+        for lst in run.new:
+            lines.append(_listing_block(lst, compact=True))
     return {"content": [{"type": "text", "text": "\n".join(lines)}]}
 
 

@@ -1,0 +1,4 @@
+# Made-up values in the tests of the secret scrubber (`abc123def456` and the example
+# key of Stripe's own documentation). One fingerprint per finding, never a rule or a path.
+4a776fe3109546f8308b61ecf6cf70ddd36836a7:tests/followups/test_scrub.py:generic-api-key:109
+4a776fe3109546f8308b61ecf6cf70ddd36836a7:tests/followups/test_scrub.py:stripe-access-token:166

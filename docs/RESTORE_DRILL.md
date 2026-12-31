@@ -23,6 +23,17 @@ this Mac: they recover from a bad edit or a deleted note, not from losing the
 Mac. To restore a note, run `git --git-dir ~/brain-vault.git log -- "<note>"`
 and `git --git-dir ~/brain-vault.git show <commit>:"<note>"`.
 
+The backup fails, and commits nothing, when a folder of the vault could not be
+read, when the vault holds no notes, or when more than half of its files are
+gone. If you deleted that many on purpose, run this once:
+
+```bash
+.venv/bin/python -m src.orchestrator.local_backup --allow-mass-deletion
+```
+
+A damaged database is not copied either, so the older copies are kept. The
+reason of the last failure is in `backup-last-error.txt` beside the stamp.
+
 ## Recovery boundary
 
 `scripts/backup_memory.sh` creates one restic snapshot containing:
@@ -31,7 +42,10 @@ and `git --git-dir ~/brain-vault.git show <commit>:"<note>"`.
 - a temporary `housing-backup.db` snapshot when the sibling live `housing.db`
   exists (saved watches, listing history, and alert deduplication);
 - the configured Markdown vault;
-- the configured private `USER_DIR` overlay.
+- the configured private `USER_DIR` overlay;
+- a `connector-data` copy of what only the connector holds: the undo store
+  (`undo.db`), the audit log (`audit/`) and the copies of deleted items
+  (`deleted/`), from `BRAIN_CONNECTOR_DATA` (default `~/connector-data`).
 
 The vault and private overlay are required by default. A deliberately
 database-only deployment must opt out with `BRAIN_BACKUP_SKIP_VAULT=1` and/or
@@ -39,7 +53,9 @@ database-only deployment must opt out with `BRAIN_BACKUP_SKIP_VAULT=1` and/or
 backup. Set `BRAIN_BACKUP_REQUIRE_HOUSING_DB=1` when housing state is part of
 the installation's recovery boundary.
 
-The script deliberately does **not** back up the Git checkout, `.venv`,
+The script deliberately does **not** back up the connector's `auth.db`, which
+holds the password hash, the one-time code secret and the tokens: after a loss
+you set a new password and code. It also leaves out the Git checkout, `.venv`,
 `.env`, service-account JSON, the Claude Code login, macOS privacy
 grants, or the restic password. Recreate code and dependencies from Git; recover
 secrets and credentials from a separate password manager.
@@ -76,11 +92,12 @@ instead of assuming a fixed restored path.
    ```
 
    A fully successful backup and retention pass atomically writes a private
-   `backup-success.stamp` beside `MEMORY_DB_PATH`. Set
-   `BRAIN_BACKUP_EXPECTED=1` in the daemon's `.env` so brain doctor monitors
-   that stamp; `BRAIN_BACKUP_STAMP_PATH` overrides its location for both
-   processes. The daemon rechecks it daily at 09:15 and alerts when the last
-   success is more than 36 hours old. Backup failures leave the previous stamp
+   `offsite-backup.stamp` beside `MEMORY_DB_PATH`, or the file named in
+   `BRAIN_BACKUP_STAMP_PATH`. Set `BRAIN_BACKUP_EXPECTED=offsite` in the
+   daemon's `.env`, so brain doctor reports this backup even if it never ran.
+   With `1` it watches every backup that has worked at least once on this Mac.
+   The daemon rechecks daily at 09:15 and alerts when a last success is more
+   than 36 hours old. Backup failures leave the previous stamp
    untouched and make an immediate best-effort Slack alert to
    `BRIEF_CHANNEL_ID` (disable only with `BRAIN_BACKUP_ALERT=0`).
 
@@ -153,7 +170,8 @@ state until inspection succeeds.
    restored source paths. Copy the verified DB to the deployment's configured
    `MEMORY_DB_PATH` with mode `0600`; copy the verified housing snapshot beside
    it as `housing.db`, also mode `0600`. Restore the `USER_DIR` overlay with
-   private directory permissions. Restore the vault only after comparing it
+   private directory permissions. Copy the restored `connector-data` files into
+   the connector's data folder. Restore the vault only after comparing it
    with any cloud-synced/current copy; do not blindly overwrite a newer vault.
 8. **Restore secrets separately.** Recreate `.env`, service-account files, the Claude Code
    login (run `claude` once), and other credentials from their independent recovery stores. Regrant

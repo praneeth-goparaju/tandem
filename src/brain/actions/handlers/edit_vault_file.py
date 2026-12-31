@@ -13,14 +13,14 @@ from src.brain.atomic_io import (
     StaleWriteError,
     atomic_write_text_if_sha256,
     confined_path,
-    read_regular_text,
+    read_regular_text_exact,
     regular_file_sha256,
 )
 
 
 def _read_existing(target: Path) -> str | None:
     try:
-        return read_regular_text(target)
+        return read_regular_text_exact(target)
     except FileNotFoundError:
         return None
 

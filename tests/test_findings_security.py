@@ -184,3 +184,24 @@ def test_bridge_hands_the_outside_content_flag_to_the_runner(isolated_db):
     assert flagged["is_error"] is False
     assert flagged["outside_content"] is True
     assert "outside_content" not in ask(["family"])
+
+
+def _store(title: str, **extra):
+    with caller_scope(ToolCaller(agent="health", area="health")):
+        return _text(_run(store_finding({"category": "FYI", "title": title, **extra})))
+
+
+def test_a_repeated_title_is_stored_again_after_a_day(isolated_db):
+    """The old finding keeps its id, because Slack messages and feedback point at it."""
+    conn = isolated_db.get_db()
+    assert _store("Birch pollen high", detail="Monday").startswith("Stored")
+    assert _store("Birch pollen high", detail="again").startswith("DEDUP")
+    for detail in ("Wednesday", "Friday"):
+        conn.execute("UPDATE findings SET created_at='2026-01-01T00:00:00'")
+        conn.commit()
+        assert _store("Birch pollen high", detail=detail).startswith("Stored")
+        assert _store("Birch pollen high", detail="again").startswith("DEDUP")
+        assert not conn.in_transaction
+    rows = conn.execute("SELECT id, detail FROM findings ORDER BY rowid").fetchall()
+    assert [row[1] for row in rows] == ["Monday", "Wednesday", "Friday"]
+    assert len({row[0] for row in rows}) == 3

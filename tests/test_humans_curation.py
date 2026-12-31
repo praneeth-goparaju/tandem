@@ -50,6 +50,9 @@ def test_set_birthday_and_festival(occ):
     assert p.occasions.birthday.enabled is True
     assert p.occasions.birthday.date == "--03-03"
 
+    from src.orchestrator import config
+
+    config.OCCASIONS_FESTIVALS.write_text("festivals:\n  diwali: {label: Diwali}\n")
     _run(humans_set_occasion({"person_id": "ravi-kumar", "occasion": "diwali"}))
     assert "diwali" in occ.people_by_id()["ravi-kumar"].occasions.festivals
     _run(humans_set_occasion({"person_id": "ravi-kumar", "occasion": "diwali", "enabled": False}))

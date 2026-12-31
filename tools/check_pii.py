@@ -218,36 +218,45 @@ def scan_tree(*, private: bool, root: Path | None = None) -> int:
     return 1
 
 
+# The owner's git settings must not change how the diff looks.
+_STAGED_DIFF = [
+    "git", "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false", "diff", "--cached", "--unified=0", "--no-color",
+    "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+]
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def staged_added_lines() -> list[tuple[str, int, str]]:
-    out = subprocess.check_output(
-        ["git", "diff", "--cached", "--unified=0", "--no-color"],
-        cwd=REPO_ROOT,
-        text=True,
+    """Every added line as (file, line number, text). Exits with 1 when git's answer is unclear."""
+    out = subprocess.check_output(  # noqa: S603 (a fixed command)
+        _STAGED_DIFF, cwd=REPO_ROOT, encoding="utf-8", errors="replace"
     )
     results: list[tuple[str, int, str]] = []
-    current_path: str | None = None
-    new_lineno = 0
-    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-    for line in out.splitlines():
-        if line.startswith("+++ b/"):
-            current_path = line[len("+++ b/"):]
-            continue
-        if line.startswith("+++ "):
-            current_path = None
-            continue
-        if line.startswith("@@"):
-            m = hunk_re.match(line)
-            if m:
-                new_lineno = int(m.group(1))
-            continue
-        if current_path is None:
-            continue
-        if line.startswith("+") and not line.startswith("+++"):
-            content = line[1:]
-            results.append((current_path, new_lineno, content))
-            new_lineno += 1
-        elif not line.startswith("-"):
-            new_lineno += 1
+    path: str | None = None
+    lineno = removed_left = added_left = 0
+    for line in out.split("\n"):
+        # Inside a hunk the counts say what a line is, so a text like "++ x" is no header.
+        if added_left and line.startswith("+"):
+            if path is not None:
+                results.append((path, lineno, line[1:]))
+            lineno += 1
+            added_left -= 1
+        elif removed_left and line.startswith("-"):
+            removed_left -= 1
+        elif line.startswith("+++ "):
+            # git puts a tab behind a name with spaces.
+            name = line[len("+++ "):].removesuffix("\t")
+            if name != "/dev/null" and not name.startswith("b/"):
+                print(
+                    "check-pii: cannot read the name of a staged file, so nothing was checked: "
+                    f"{name}", file=sys.stderr,
+                )
+                raise SystemExit(1)
+            path = name.removeprefix("b/") if name != "/dev/null" else None
+        elif hunk := _HUNK.match(line):
+            removed_left = int(hunk[1] or 1)
+            lineno, added_left = int(hunk[2]), int(hunk[3] or 1)
     return results
 
 

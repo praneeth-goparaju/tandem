@@ -53,3 +53,17 @@ is a copy/edit aid for the user, not an outbound messaging integration.
 Diary notes and occasion configuration remain local except for content sent to
 the configured model during processing and the resulting Slack notification.
 Do not place personal profile, channel, or contact values in tracked config.
+
+## The people file
+
+`people.yaml`, `festivals.yaml` and `voice.yaml` are in `$USER_DIR/occasions/`
+(`OCCASIONS_DIR` names another folder), and you may edit them by hand. A file
+that cannot be read is never overwritten: the tools name the file and the
+problem, and change nothing until it is repaired. The version before the last
+change is kept beside it as `people.previous.yaml`.
+
+- A date is `YYYY-MM-DD`, or `--MM-DD` when the year is unknown. Put it in
+  quotation marks when you type it yourself.
+- A festival must be in `festivals.yaml` before a person can be added to it.
+- Two people need two notes. When both have the same name, set a different
+  `dossier` path for one of them.

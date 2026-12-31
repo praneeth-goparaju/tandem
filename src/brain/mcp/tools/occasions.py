@@ -5,6 +5,7 @@ import json
 from src.brain.mcp._common import _ok, _wrap_external
 from src.brain.mcp.caller_context import require_current_caller
 from src.brain.mcp.tool_registry import brain_tool
+from src.brain.mcp.tools._people import shared_note_warning, tells_file_problems
 
 INTERVIEW_LEAD_DAYS = 5
 DRAFT_LEAD_DAYS = 1
@@ -22,7 +23,8 @@ DEFAULT_WINDOW_DAYS = 7
         "include suggested wording in Slack). Only in-scope people are included; "
         "already-reminded "
         "occasions are returned with their flags false so you can see the full "
-        "picture. Run this first every cycle."
+        "picture. `problems` names people whose saved date is not a real day: tell "
+        "the user, because no reminder comes for them. Run this first every cycle."
     ),
     input_schema={
         "type": "object",
@@ -31,6 +33,7 @@ DEFAULT_WINDOW_DAYS = 7
         },
     },
 )
+@tells_file_problems
 async def occasions_scan(args):
     from src.brain.occasions import occasion_guard as og
     from src.brain.occasions import store
@@ -42,7 +45,8 @@ async def occasions_scan(args):
     festivals = store.load_festivals().festivals
 
     out = []
-    for h in og.window_hits(pf.people, festivals, today, days):
+    problems: list[str] = []
+    for h in og.window_hits(pf.people, festivals, today, days, problems=problems):
         occ_year = int(h["date"][:4])
         already = store.already_reminded(h["person_id"], h["occasion"], occ_year)
         d = h["days_out"]
@@ -71,6 +75,7 @@ async def occasions_scan(args):
                     "banned_cliches": voice.banned_cliches,
                 },
                 "occasions": out,
+                "problems": problems,
             },
             indent=2,
             ensure_ascii=False,
@@ -95,6 +100,7 @@ async def occasions_scan(args):
         "required": ["person_id", "occasion", "year"],
     },
 )
+@tells_file_problems
 async def occasions_record_reminder(args):
     from src.brain.occasions import store
 
@@ -128,6 +134,7 @@ async def occasions_record_reminder(args):
         "required": ["person_id"],
     },
 )
+@tells_file_problems
 async def occasions_get_dossier(args):
     from src.brain.atomic_io import confined_path, read_regular_text
     from src.brain.occasions import store
@@ -145,7 +152,7 @@ async def occasions_get_dossier(args):
         return _ok("ERROR: dossier path escapes the vault or crosses a symlink")
     try:
         return _ok(_wrap_external(
-            read_regular_text(path),
+            shared_note_warning(p) + read_regular_text(path),
             source="occasions/dossier",
         ))
     except FileNotFoundError:
@@ -172,6 +179,7 @@ async def occasions_get_dossier(args):
         "required": ["draft", "final"],
     },
 )
+@tells_file_problems
 async def occasions_learn_edit(args):
     caller = require_current_caller()
     if not caller.is_reply:
