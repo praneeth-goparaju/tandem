@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import sys
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -72,18 +73,13 @@ def _is_mail_archive(name: str, params: dict[str, Any]) -> bool:
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=1.0)
-    except TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+    for stop in (signal.SIGTERM, signal.SIGKILL):
+        # macOS answers "not permitted" when the process has ended but was not collected yet.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, stop)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
             return
-        await proc.wait()
 
 
 async def _run_bridge(operation: str, payload: Any, timeout_s: float) -> str:

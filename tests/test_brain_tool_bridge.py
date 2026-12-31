@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +143,27 @@ def test_bridge_call_rejects_output_over_1mb(
     """)
     with pytest.raises(RuntimeError, match="1MB"):
         asyncio.run(bridge_call("mail_search", {}, ["mail_search"], {}))
+
+
+def test_a_bridge_that_has_just_ended_is_stopped_without_an_error() -> None:
+    """macOS answers "not permitted" for a process that has ended and was not collected yet."""
+    ended = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+    for _ in range(200):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(ended.pid)], capture_output=True, text=True)
+        if state.stdout.startswith("Z"):
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the process did not end")
+
+    class Ended:
+        pid, returncode = ended.pid, None
+
+        async def wait(self) -> int:
+            return ended.wait()
+
+    asyncio.run(bridge._terminate(Ended()))
+    assert ended.returncode == 0
 
 
 class _FakeBridge:
