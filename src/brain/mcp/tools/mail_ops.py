@@ -298,6 +298,12 @@ _TEXT_ATTACHMENT_TYPES = frozenset({
 _RFC822_SIZE_RE = _re.compile(rb"RFC822\.SIZE\s+(\d+)", _re.IGNORECASE)
 
 
+_NO_SUCH_UID = (
+    "message uid={uid} not found in this mailbox; a message gets another uid when it is moved, "
+    "for example to Archive, so search for it again"
+)
+
+
 def fetch_raw_message(m: imaplib.IMAP4_SSL, uid: str, mailbox: str) -> bytes:
     uid_b = validate_single_uid(uid)
     validate_mailbox_name(mailbox)
@@ -310,7 +316,7 @@ def fetch_raw_message(m: imaplib.IMAP4_SSL, uid: str, mailbox: str) -> bytes:
         f"(RFC822.SIZE BODY.PEEK[]<0.{MAX_RAW_MESSAGE_BYTES + 1}>)",
     )
     if status != "OK" or not data or not isinstance(data[0], tuple):
-        raise RuntimeError(f"message uid={uid} not found")
+        raise RuntimeError(_NO_SUCH_UID.format(uid=uid))
     meta, raw = data[0]
     size_match = _RFC822_SIZE_RE.search(meta if isinstance(meta, bytes) else b"")
     declared_size = int(size_match.group(1)) if size_match else None

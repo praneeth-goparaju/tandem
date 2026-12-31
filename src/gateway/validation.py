@@ -192,7 +192,8 @@ def _validate(instance: object, schema: Mapping[str, Any], *, path: str, depth: 
         if not isinstance(enum, list):
             raise SchemaValidationError("published schema has an invalid enum")
         if instance not in enum:
-            raise SchemaValidationError(f"{path} must be one of the published enum values")
+            allowed = ", ".join(str(item) for item in enum)
+            raise SchemaValidationError(f"{path} must be one of: {allowed}")
 
     if isinstance(instance, Mapping):
         _validate_object(instance, schema, path=path, depth=depth)
@@ -221,6 +222,17 @@ def _validate_object(
     path: str,
     depth: int,
 ) -> None:
+    properties = schema.get("properties", {})
+    if not isinstance(properties, Mapping):
+        raise SchemaValidationError("published schema has invalid properties")
+    if schema.get("additionalProperties", True) is False:
+        for name in instance:
+            if name not in properties:
+                allowed = ", ".join(properties) or "none"
+                raise SchemaValidationError(
+                    f"{path}.{name} is not an allowed property; allowed: {allowed}"
+                )
+
     required = schema.get("required", [])
     if not isinstance(required, list) or any(not isinstance(item, str) for item in required):
         raise SchemaValidationError("published schema has an invalid required list")
@@ -228,15 +240,10 @@ def _validate_object(
         if name not in instance:
             raise SchemaValidationError(f"{path}.{name} is required")
 
-    properties = schema.get("properties", {})
-    if not isinstance(properties, Mapping):
-        raise SchemaValidationError("published schema has invalid properties")
     for name, value in instance.items():
         child_schema = properties.get(name)
         if child_schema is None:
             additional = schema.get("additionalProperties", True)
-            if additional is False:
-                raise SchemaValidationError(f"{path}.{name} is not an allowed property")
             if additional is True:
                 continue
             if not isinstance(additional, Mapping):

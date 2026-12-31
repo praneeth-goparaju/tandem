@@ -36,6 +36,8 @@ Fixes from an audit of December 2026. What you may notice:
   folder, and chats cannot change the daily note templates. When no line has the
   words as you typed them, a search lists the lines, or else the notes, that hold
   every word, and says so.
+  A path with no note is answered with where a note of that name is, and
+  `field_name` alone finds the notes that have the field.
 - Mail and reminders: the newest mail and the reminders completed last are listed
   first, and a list that was cut says so. The answer after archiving names the
   sender and the subject.

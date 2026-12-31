@@ -39,6 +39,8 @@ FRONTMATTER_FENCE = "---"
 DAY = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 
 
+_MIN_NAME_CHARS = 5
+_MAX_NAMED_NOTES = 3
 AS_TYPED = "as typed"
 WORDS_IN_LINE = "every word in one line"
 WORDS_IN_NOTE = "every word in one note or its file name"
@@ -135,6 +137,8 @@ def _has_field(text: str, field: tuple[str, str]) -> bool:
     key, wanted = field
     if key not in data:
         return False
+    if not wanted:
+        return True
     value = data[key]
     return any(
         _fold(str(item)) == _fold(wanted)
@@ -230,6 +234,23 @@ def _shares(counts: list[int], limit: int) -> list[int]:
     return shares
 
 
+def notes_named_like(
+    vault: Path, rel: str, leave_out: Callable[[str], str | None] | None = None
+) -> list[str]:
+    """Where the notes are whose file name is that of ``rel``, or else begins with it."""
+    wanted = _fold(PurePosixPath(rel).name.removesuffix(NOTE_SUFFIX).strip())
+    if len(wanted) < _MIN_NAME_CHARS:
+        return []
+    root = _root(vault)
+    same: list[str] = []
+    longer: list[str] = []
+    for path in _note_files(root, root):
+        name, found = _fold(path.stem), _relative(path, root)
+        if name.startswith(wanted) and (leave_out is None or leave_out(found) is None):
+            (same if name == wanted else longer).append(found)
+    return (same or longer)[:_MAX_NAMED_NOTES]
+
+
 def search(
     vault: Path,
     query: str,
@@ -243,7 +264,7 @@ def search(
     ``folder`` limits the search to one vault folder, or to one note when it is a
     note's path; ``NoSuchFolder`` is raised when it is neither. ``field`` keeps
     only notes whose frontmatter has that key with that value, or with a list
-    that holds it, ignoring case; a note whose frontmatter cannot be parsed
+    that holds it, ignoring case, or with any value when it is empty; a note whose frontmatter cannot be parsed
     never matches. A folder whose own path has a part starting with ``.`` is
     not searched.
 

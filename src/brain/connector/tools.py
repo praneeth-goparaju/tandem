@@ -220,8 +220,8 @@ def _date_arg(args: Mapping[str, Any], name: str) -> date | None:
 
 async def _vault_search(env: ToolEnv, call: Call, args: dict[str, Any]) -> str:
     field_name, field_value = _text_arg(args, "field_name"), _text_arg(args, "field_value")
-    if bool(field_name) != bool(field_value):
-        raise ValueError("give field_name and field_value together")
+    if field_value and not field_name:
+        raise ValueError("field_value needs field_name")
     folder = _text_arg(args, "folder")
     named = _others_day(env, call, folder) if folder else None
 
@@ -462,7 +462,7 @@ _VAULT_TOOLS: tuple[ToolDef, ...] = (
                 "query": string_schema("Words to find, matched without regard to case."),
                 "folder": string_schema("Only search inside this vault folder."),
                 "field_name": string_schema("Only notes whose frontmatter has this field..."),
-                "field_value": string_schema("...with this value."),
+                "field_value": string_schema("...with this value. Left out: with any value."),
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
             }
         ),
@@ -667,7 +667,7 @@ _TARGET_KEYS = (
     "list_name",
     "date_from",
 )
-_LONG_TEXT_KEYS = frozenset({"old", "new", "text", "notes", "description"})
+_LONG_TEXT_KEYS = frozenset({"old", "new", "text", "content", "notes", "description"})
 
 
 def audit_target(args: Mapping[str, Any]) -> str:
@@ -701,9 +701,27 @@ def _plain(message: str, env: ToolEnv) -> str:
     return message
 
 
+def _as_listed(args: dict[str, Any], schema: Mapping[str, Any]) -> dict[str, Any]:
+    """``args`` with a value such as 'Outlook' written as the schema lists it, 'outlook'."""
+    result = dict(args)
+    for name, rule in schema.get("properties", {}).items():
+        value = result.get(name)
+        if isinstance(value, str) and value not in (listed := rule.get("enum") or [value]):
+            same = [item for item in listed if str(item).casefold() == value.strip().casefold()]
+            result[name] = same[0] if len(same) == 1 else value
+    return result
+
+
+def _nearby(env: ToolEnv, call: Call, missing: str) -> str:
+    """Where a note with the missing note's name is; never the other person's daily note."""
+    found = read.notes_named_like(env.vault, missing, lambda rel: _others_day(env, call, rel))
+    return f". Did you mean {' or '.join(found)}?" if found else ""
+
+
 async def run_tool(tool: ToolDef, env: ToolEnv, args: dict[str, Any], call: Call) -> str:
     """Run one call of ``tool`` and return its text; every failure becomes ``ERROR: ...`` text."""
     try:
+        args = _as_listed(args, tool.schema)
         validate_arguments(args, tool.schema)
         with anyio.CancelScope(shield=True):
             text = await tool.func(env, call, args)
@@ -712,7 +730,10 @@ async def run_tool(tool: ToolDef, env: ToolEnv, args: dict[str, Any], call: Call
         return f"ERROR: invalid arguments for {tool.name}: {error}"
     except FileNotFoundError as error:
         missing = error.filename or (error.args[0] if error.args else "")
-        return _plain(f"ERROR: nothing at {missing}", env)
+        text = _plain(f"ERROR: nothing at {missing}", env)
+        if not isinstance(args.get("path"), str) or args["path"] != missing:
+            return text
+        return text + await asyncio.to_thread(_nearby, env, call, missing)
     except (PathRefused, StaleVersion, NotDownloaded, NameExists, EditRefused, ValueError) as error:
         return _plain(f"ERROR: {error}", env)
     except Exception as error:
