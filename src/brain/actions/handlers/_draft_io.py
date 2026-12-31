@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import stat
@@ -36,7 +37,15 @@ def frontmatter_field(text: str, key: str) -> str | None:
     block = text[3:end]
     pattern = re.compile(rf"^{re.escape(key)}:\s*(.+?)\s*$", re.MULTILINE)
     m = pattern.search(block)
-    return m.group(1).strip() if m else None
+    if m is None:
+        return None
+    value = m.group(1).strip()
+    if value.startswith('"'):
+        try:
+            return str(json.loads(value))  # `create_draft` writes the title and the recipient like this
+        except ValueError:
+            pass
+    return value
 
 
 def extract_body(text: str) -> str:

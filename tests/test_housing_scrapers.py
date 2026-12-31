@@ -307,3 +307,36 @@ def test_the_scraper_client_never_follows_redirects():
         assert client.trust_env is False
     finally:
         asyncio.run(client.aclose())
+
+
+@pytest.mark.parametrize(
+    ("said", "area"),
+    [
+        ("Grundstück 1.120 m², 180 m² Wohnraum", 180),
+        ("119,5 m² Wohnfläche, Grund 640 qm", 119.5),
+        ("Haus mit 142.75 qm", 142.75),
+    ],
+)
+def test_kleinanzeigen_reads_german_thousands(said, area) -> None:
+    from bs4 import BeautifulSoup
+
+    article = BeautifulSoup(
+        f'<article><script type="application/ld+json">{json.dumps({"description": said})}</script></article>',
+        "html.parser",
+    )
+    assert kleinanzeigen._extract_from_jsonld(article)[1] == area
+
+
+def test_two_houses_of_one_project_are_both_kept() -> None:
+    from src.brain.housing.models import Listing
+    from src.brain.housing.search import _dedup
+
+    def house(source, number, price, sqm, rooms):
+        return Listing(
+            source=source, source_id=number, url="u", title=f"Neubau Doppelhaushälfte Musterstadt - Haus {number}",
+            price_eur=price, postcode="12345", sqm=sqm, rooms=rooms,
+        )
+
+    one, two = house("a", "1", 649_000, 128, 5), house("a", "2", 655_000, 151, 6)
+    again = house("b", "1", 649_000, 129, 5)
+    assert _dedup([one, two, again]) == [one, two]

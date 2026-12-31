@@ -25,3 +25,9 @@ def test_fuzzy_match_catches_rewordings() -> None:
 
 def test_fuzzy_match_rejects_unrelated() -> None:
     assert fuzzy_match("Apply to OpenAI", "Fix the bathroom sink") is False
+
+
+def test_the_order_of_the_words_counts() -> None:
+    there, back = "Book flight Berlin to Rome", "Book flight Rome to Berlin"
+    assert title_hash(there) != title_hash(back)
+    assert fuzzy_match(there, back) is True

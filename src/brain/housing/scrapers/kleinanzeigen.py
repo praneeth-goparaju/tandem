@@ -37,12 +37,15 @@ _NO_HITS_RE = re.compile(r"Es wurden (?:leider )?keine Ergebnisse")
 CORRIDOR_LOCATION_ID = _HC.kleinanzeigen_location_id if _HC.configured else ""
 CORRIDOR_RADIUS_KM = _HC.kleinanzeigen_radius_km if _HC.configured else 0
 
-_WOHNFL_SQM_RE = re.compile(
-    r"(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|qm)\s*(?:Wohnfläche|Wfl)",
-    re.IGNORECASE,
-)
-_ANY_SQM_RE = re.compile(r"(?:ca\.?\s*)?(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|qm)", re.IGNORECASE)
+_SQM = r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d{2,4}(?:[.,]\d{1,2})?)\s*(?:m²|qm)"
+_WOHNFL_SQM_RE = re.compile(_SQM + r"\s*(?:Wohnfläche|Wfl)", re.IGNORECASE)
+_ANY_SQM_RE = re.compile(_SQM, re.IGNORECASE)
 _ROOMS_RE = re.compile(r"(\d+(?:[.,]\d)?)\s*(?:Zimmer|Zi\.?)\b", re.IGNORECASE)
+
+
+def _square_metres(match: re.Match[str]) -> float:
+    """The area of a match: "1.120" is a thousand and more, "119.5" and "119,5" are not."""
+    return float(re.sub(r"\.(?=\d{3})", "", match.group(1)).replace(",", "."))
 
 
 def _extract_from_jsonld(article) -> tuple[float | None, float | None]:
@@ -63,10 +66,10 @@ def _extract_from_jsonld(article) -> tuple[float | None, float | None]:
     sqm = None
     m = _WOHNFL_SQM_RE.search(desc)
     if m:
-        sqm = float(m.group(1).replace(",", "."))
+        sqm = _square_metres(m)
     else:
         for cand in _ANY_SQM_RE.finditer(desc):
-            v = float(cand.group(1).replace(",", "."))
+            v = _square_metres(cand)
             if 50 <= v <= 500:
                 sqm = v
                 break
@@ -87,7 +90,7 @@ def _extract_from_card(article) -> tuple[float | None, float | None]:
         if len(text) > 40 or not _CARD_FACTS_RE.search(text):
             continue
         sqm_match, rooms_match = _ANY_SQM_RE.search(text), _ROOMS_RE.search(text)
-        sqm = float(sqm_match.group(1).replace(",", ".")) if sqm_match else None
+        sqm = _square_metres(sqm_match) if sqm_match else None
         rooms = float(rooms_match.group(1).replace(",", ".")) if rooms_match else None
         return rooms, sqm
     return None, None

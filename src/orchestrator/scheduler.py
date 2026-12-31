@@ -150,23 +150,15 @@ async def _maybe_catch_up_backup() -> None:
         await _run_local_backup()
 
 
-async def _run_garmin_sync(days_back: int = 7, include_today: bool = False) -> None:
-    from src.db import utcnow
+async def _run_garmin_sync() -> None:
     from src.orchestrator import garmin_sync
 
-    label = "garmin sync"
     try:
-        counts = await asyncio.to_thread(
-            garmin_sync.run_once, None, days_back, None, include_today
-        )
+        counts = await asyncio.to_thread(garmin_sync.sync_now)
     except Exception as e:  # noqa: BLE001
-        log.warning(f"{label} failed: {e}")
+        log.warning("garmin sync failed: %s", e)
         return
-    log.info(f"{label}: {counts}")
-    try:
-        _set_daemon_state("last_garmin_sync", utcnow())
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"failed to stamp last_garmin_sync: {e}")
+    log.info("garmin sync: %s", counts)
 
 
 async def _run_backup_freshness_check() -> None:
@@ -317,7 +309,6 @@ def create_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(
         _run_garmin_sync,
         cron_trigger("0 7 * * *", timezone=TZ),
-        kwargs={"days_back": 7, "include_today": True},
         id="garmin_sync",
         name="Garmin sync (daily)",
         max_instances=1,

@@ -18,6 +18,7 @@ from src.brain.atomic_io import (
 log = logging.getLogger(__name__)
 
 DAYS_BACK = 7
+MAX_DAYS_BACK = 31  # each day is about 18 requests
 
 
 # The token store holds Garmin's "DI" identity trio (di_token, di_refresh_token,
@@ -602,10 +603,10 @@ def run_once(
 
     if errors is not None:
         errors.extend(failed)
-    if fetch_errors and days_synced == 0:
+    if days_synced == 0 and (fetch_errors or failed):
         raise RuntimeError(
-            f"garmin-sync: all {fetch_errors} day(s) failed to fetch — "
-            "treating as an outage, not an empty week"
+            f"garmin-sync: no day could be read ({fetch_errors} day(s) failed as a whole, "
+            f"{len(failed)} request(s) failed) — treating as an outage, not an empty week"
         )
     log.info("garmin-sync: synced %d day(s), %d request(s) failed", days_synced, len(failed))
     return {
@@ -615,18 +616,31 @@ def run_once(
     }
 
 
+def _days_to_read(conn, today: str | None) -> int:
+    """A week, or back to the last sync that worked when that is longer ago."""
+    row = conn.execute("SELECT value FROM daemon_state WHERE key='last_garmin_sync'").fetchone()
+    anchor = date_cls.fromisoformat(today) if today else date_cls.today()
+    try:
+        missed = (anchor - datetime.fromisoformat(row[0]).date()).days if row else 0
+    except ValueError:
+        missed = 0
+    return min(max(DAYS_BACK, missed + 1), MAX_DAYS_BACK)
+
+
 def sync_now(garmin=None, today: str | None = None) -> dict[str, Any]:
-    """The last seven days including today, and the stamp that says the sync worked.
+    """The last seven days including today, or everything since the last sync that worked
+    (at most ``MAX_DAYS_BACK`` days), and the stamp that says the sync worked.
 
     Returns the counts of ``run_once``, the newest stored day and the errors.
     """
     from src.db import get_db, utcnow
 
     errors: list[str] = []
-    counts = run_once(
-        garmin=garmin, days_back=DAYS_BACK, today=today, include_today=True, errors=errors
-    )
     conn = get_db()
+    counts = run_once(
+        garmin=garmin, days_back=_days_to_read(conn, today), today=today, include_today=True,
+        errors=errors,
+    )
     conn.execute(
         "INSERT INTO daemon_state(key, value) VALUES('last_garmin_sync', ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

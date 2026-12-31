@@ -7,20 +7,15 @@ from datetime import date
 from pathlib import Path
 
 from src.brain.atomic_io import atomic_create_text, confined_path, read_regular_text
+from src.brain.slug import slugify
 from src.db import get_db
 from src.memory import store
 
-_SLUG_MAX = 60
 _IDENTITY_MAX = 24
 
 
 class PromotionConflict(RuntimeError):
     ...
-
-
-def slugify(text: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return slug[:_SLUG_MAX].rstrip("-") or "note"
 
 
 def stable_identity(value: str, body: str) -> str:
@@ -51,7 +46,7 @@ def promotion_path(
     )
     notes_dir = confined_path(vault_root, notes_relative)
     suffix = stable_identity(identity, body)
-    path = notes_dir / f"{date_str}-{slugify(title)}-{suffix}.md"
+    path = notes_dir / f"{date_str}-{slugify(title, "note")}-{suffix}.md"
     return vault_root.resolve(), path
 
 

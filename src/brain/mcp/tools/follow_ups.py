@@ -623,9 +623,11 @@ async def follow_ups_update(args):
         ):
             return _err(f"{follow_up_id} changed while this ran; list it again")
         _record_work(follow_up_id, update)
-        if not await close_follow_up(follow_up_id, status, actor=caller.agent):
+        still_open = await close_follow_up(follow_up_id, status, actor=caller.agent)
+        if still_open is None:
             return _err(f"{follow_up_id} changed while this ran; list it again")
-        return _ok(f"{follow_up_id} {status}")
+        left = "".join(f"; its reminder id={one} could not be ticked and is still open" for one in still_open)
+        return _ok(f"{follow_up_id} {status}{left}")
     elif not update_follow_up(
         follow_up_id, status=status or current, research=update.research, summary=update.summary,
         expected_status=current,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -129,3 +130,15 @@ def test_no_direct_action_is_stopped_before_its_own_time_limit() -> None:
     default = BridgeSettings.timeout_seconds
     for name in TRUSTED_WRITE_TOOLS:
         assert tool_time_limit(name, default) >= handler_timeout(name) + 30, name
+
+
+def test_the_time_limit_also_counts_while_the_request_is_sent(tmp_path) -> None:
+    _bridge(tmp_path, "import time\ntime.sleep(5)\n")
+    settings = BridgeSettings(
+        directory=tmp_path, python=Path(sys.executable), module="fake_bridge", timeout_seconds=0.3,
+    )
+
+    started = time.monotonic()
+    with pytest.raises(BackendTimeoutError, match="exceeded"):
+        CommandBackend(settings).invoke("list", {"text": "x" * 300_000})
+    assert time.monotonic() - started < 3

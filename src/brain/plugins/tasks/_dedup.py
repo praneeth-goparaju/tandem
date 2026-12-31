@@ -21,7 +21,8 @@ def _tokens(title: str) -> list[str]:
 
 
 def normalize_title(title: str) -> str:
-    return " ".join(sorted(_tokens(title)))
+    """The words that count, in their order: "Berlin to Rome" is not "Rome to Berlin"."""
+    return " ".join(_tokens(title))
 
 
 def _day(due: str | None) -> str | None:
@@ -63,7 +64,7 @@ def _title(task: dict[str, Any]) -> str:
 
 
 def fuzzy_match(a: str, b: str) -> bool:
-    na, nb = normalize_title(a), normalize_title(b)
+    na, nb = " ".join(sorted(_tokens(a))), " ".join(sorted(_tokens(b)))
     if not na or not nb:
         return False
     if SequenceMatcher(None, na, nb).ratio() >= _SEQ_THRESHOLD:

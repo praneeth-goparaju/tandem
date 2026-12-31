@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, time, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from src.brain.actions.alarms import due_date_components, localize_datetime
 from src.brain.mcp.tools._icloud import eventkit_store
 from src.brain.plugins.base import TaskCreateOutcomeUnknown
 
@@ -42,29 +43,16 @@ def _fleet_priority(ek: Any) -> int:
     return 2
 
 
-def _parse_due(s: str) -> datetime | None:
+def _parse_due(s: str) -> datetime:
     s = s.strip()
-    if _DATE_ONLY_RE.fullmatch(s):
-        return datetime.combine(date.fromisoformat(s), time(9, 0))
     try:
+        if _DATE_ONLY_RE.fullmatch(s):
+            return datetime.combine(date.fromisoformat(s), time(9, 0))
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
-        return None
-
-
-def _due_components(dt: datetime):
-    if dt.tzinfo is not None:
-        dt = dt.astimezone()
-    from Foundation import NSDateComponents, NSTimeZone
-
-    comps = NSDateComponents.alloc().init()
-    comps.setYear_(dt.year)
-    comps.setMonth_(dt.month)
-    comps.setDay_(dt.day)
-    comps.setHour_(dt.hour)
-    comps.setMinute_(dt.minute)
-    comps.setTimeZone_(NSTimeZone.localTimeZone())
-    return comps
+        raise ValueError(
+            f"due {s!r} is not a date Apple Reminders can use; give 2027-01-15 or 2027-01-15T18:00"
+        ) from None
 
 
 def _components_date_str(comps) -> str | None:
@@ -136,9 +124,10 @@ def _resolve_list(store, name: str | None):
     calendars = list(store.calendarsForEntityType_(_EK_ENTITY_REMINDER) or [])
     if name:
         needle = name.strip().lower()
-        for c in calendars:
-            if needle in str(c.title()).lower():
-                return c
+        titled = [(str(c.title()).strip().lower(), c) for c in calendars]
+        for found in ([c for t, c in titled if t == needle], [c for t, c in titled if needle in t]):
+            if found:
+                return found[0]
         raise RuntimeError(f"no Reminders list matching {name!r}")
     default = store.defaultCalendarForNewReminders()
     if default is not None:
@@ -236,6 +225,7 @@ class AppleRemindersTaskManager:
         due: str | None = None,
         labels: list[str] | None = None,
     ) -> dict[str, Any]:
+        due_local = localize_datetime(_parse_due(str(due))) if due else None
         store = eventkit_store()
         target = _resolve_list(store, project)
         rem = _reminder_class().reminderWithEventStore_(store)
@@ -248,14 +238,8 @@ class AppleRemindersTaskManager:
             rem.setNotes_(notes)
         if priority is not None:
             rem.setPriority_(_ek_priority(priority))
-        if due:
-            dt = _parse_due(str(due))
-            if dt is None:
-                log.warning(
-                    "apple_reminders: unparseable due %r — creating without due date", due
-                )
-            else:
-                rem.setDueDateComponents_(_due_components(dt))
+        if due_local:
+            rem.setDueDateComponents_(due_date_components(due_local))
         _save(store, rem)
         return {"id": str(rem.calendarItemIdentifier()), "url": None}
 

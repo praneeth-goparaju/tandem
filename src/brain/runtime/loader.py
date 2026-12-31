@@ -10,6 +10,7 @@ import yaml
 
 from src.brain.atomic_io import read_regular_text
 from src.brain.runtime.spec import AgentSpec, ModeSpec
+from src.brain.runtime.vault_instructions import deep_merge
 from src.brain.runtime.vault_instructions import load_config as load_vault_instructions
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.DOTALL)
@@ -92,17 +93,6 @@ def load_yaml(path: Path) -> dict[str, Any]:
     return yaml.safe_load(text) or {}
 
 
-def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        current = merged.get(key)
-        if isinstance(current, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge(current, value)
-        else:
-            merged[key] = value
-    return merged
-
-
 def resolve_user_dir(repo_root: Path) -> Path:
     return Path(
         os.path.abspath(
@@ -116,7 +106,7 @@ def load_integrations(config_dir: Path, user_dir: Path | None = None) -> dict[st
     if user_dir is None:
         return base
     overlay = load_yaml(user_dir / "integrations.yaml")
-    return _deep_merge(base, overlay) if overlay else base
+    return deep_merge(base, overlay) if overlay else base
 
 
 def load_all(repo_root: Path) -> LoadedConfig:

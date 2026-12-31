@@ -18,6 +18,7 @@ log = logging.getLogger("brain.followups.close")
 
 CLOSING = ("done", "dismissed")
 _REMINDER_ID = re.compile(r"created reminder id=(\S+)")
+_TICKED = re.compile(r"^action \S+ executed:")
 
 
 def linked_reminder_ids(item: dict) -> list[str]:
@@ -66,7 +67,8 @@ async def drop_smart_reminders(follow_up_id: str, actions: list[dict]) -> None:
     drop_follow_up_actions(follow_up_id, ids)
 
 
-async def _tick(reminder_id: str, follow_up_id: str, *, why: str = "closed") -> None:
+async def _tick(reminder_id: str, follow_up_id: str, *, why: str = "closed") -> bool:
+    """Complete one reminder; False when it is still open."""
     from src.brain.mcp.caller_context import ToolCaller, caller_scope
     from src.brain.mcp.tools.actions import propose_action
 
@@ -79,8 +81,11 @@ async def _tick(reminder_id: str, follow_up_id: str, *, why: str = "closed") -> 
             "payload": {"id": reminder_id},
             "rationale": f"{follow_up_id} was {why}",
         })
-    if result.get("is_error"):
-        log.warning("reminder %s for %s was not ticked: %s", reminder_id, follow_up_id, result)
+    said = " ".join(str(block.get("text") or "") for block in result.get("content") or [])
+    if result.get("is_error") or not _TICKED.search(said):
+        log.warning("reminder %s for %s was not ticked: %s", reminder_id, follow_up_id, said)
+        return False
+    return True
 
 
 def _close_row(follow_up_id: str, status: str, actor: str) -> dict | None:
@@ -102,17 +107,20 @@ def _close_row(follow_up_id: str, status: str, actor: str) -> dict | None:
     return item
 
 
-async def close_follow_up(follow_up_id: str, status: str, *, actor: str) -> bool:
+async def close_follow_up(follow_up_id: str, status: str, *, actor: str) -> list[str] | None:
     """Set an open or raised item done or dismissed and tick its linked reminders.
 
-    Returns False when the item is unknown or already closed; nothing else changes then.
+    Returns the ids of the reminders that could not be ticked, or None when the item is
+    unknown or already closed; nothing else changes then.
     The database work runs in a worker thread, off the event loop.
     """
     if status not in CLOSING:
         raise ValueError(f"status must be one of {', '.join(CLOSING)}")
     item = await asyncio.to_thread(_close_row, follow_up_id, status, actor)
     if item is None:
-        return False
-    for reminder_id in await asyncio.to_thread(linked_reminder_ids, item):
-        await _tick(reminder_id, follow_up_id)
-    return True
+        return None
+    return [
+        reminder_id
+        for reminder_id in await asyncio.to_thread(linked_reminder_ids, item)
+        if not await _tick(reminder_id, follow_up_id)
+    ]

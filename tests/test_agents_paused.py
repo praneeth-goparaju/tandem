@@ -77,7 +77,6 @@ def test_code_jobs_stay_scheduled_when_paused(monkeypatch) -> None:
     assert instance.get_job("garmin_sync_intraday") is None
     garmin = instance.get_job("garmin_sync")
     assert (str(garmin.trigger.fields[5]), str(garmin.trigger.fields[6])) == ("7", "0")
-    assert garmin.kwargs == {"days_back": 7, "include_today": True}
 
 
 def test_morning_catch_up_fires_when_not_paused(isolated_db, monkeypatch) -> None:
