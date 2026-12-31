@@ -30,8 +30,15 @@ Fixes from an audit of December 2026. What you may notice:
   certificate.
 - Calendar: a repeating event is changed only as a whole and only when
   `whole_series` is set. A time without an offset is local time, not UTC.
+  An event that ends before it starts is refused. `humans_meetings` finds
+  meetings again, and says when the calendar could not be read.
 - Vault: a search leaves out the other person's daily notes unless you name the
-  folder, and chats cannot change the daily note templates.
+  folder, and chats cannot change the daily note templates. When no line has the
+  words as you typed them, a search lists the lines, or else the notes, that hold
+  every word, and says so.
+- Mail and reminders: the newest mail and the reminders completed last are listed
+  first, and a list that was cut says so. The answer after archiving names the
+  sender and the subject.
 - Backup: each backup has its own success stamp. The nightly one stops when most
   notes are gone, instead of recording the loss; `--allow-mass-deletion` lets it
   through once.
