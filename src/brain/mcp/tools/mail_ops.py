@@ -13,6 +13,7 @@ import hashlib
 import imaplib
 import re as _re
 
+from src.brain.mcp._common import _bracket
 from src.brain.mcp.tools._icloud import (
     validate_mailbox_name,
     validate_single_uid,
@@ -74,7 +75,7 @@ def _selected_uidvalidity(m: imaplib.IMAP4_SSL) -> str:
     return match.group()
 
 
-def _selected_mail_snapshot(m: imaplib.IMAP4_SSL, uid: str) -> dict[str, str]:
+def _selected_mail_snapshot(m: imaplib.IMAP4_SSL, uid: str, mailbox: str) -> dict[str, str]:
     uid_b = validate_single_uid(uid)
     status, data = m.uid(
         "FETCH",
@@ -83,7 +84,7 @@ def _selected_mail_snapshot(m: imaplib.IMAP4_SSL, uid: str) -> dict[str, str]:
         f"<0.{MAX_SNAPSHOT_HEADER_BYTES + 1}>)",
     )
     if status != "OK" or not data or not isinstance(data[0], tuple):
-        raise RuntimeError(f"message uid={uid} not found")
+        raise RuntimeError(f"message uid={uid} not found in {mailbox}")
     raw = data[0][1]
     if not isinstance(raw, bytes) or len(raw) > MAX_SNAPSHOT_HEADER_BYTES:
         raise RuntimeError("message identity headers exceed the snapshot limit")
@@ -109,7 +110,7 @@ def _snapshot_message_sync(
     provider = _get_provider(provider_name)
     with _imap_session(provider) as m:
         _select_mailbox(m, mailbox, readonly=True)
-        return _selected_mail_snapshot(m, uid)
+        return _selected_mail_snapshot(m, uid, mailbox)
 
 
 async def snapshot_message(
@@ -177,10 +178,15 @@ def _archive_selected(
 ) -> str:
     """Archive one message in the mailbox already selected read-write on `m`."""
     uid_b = validate_single_uid(uid)
-    if expected_snapshot is not None:
-        actual = _selected_mail_snapshot(m, uid_b)
-        if actual != expected_snapshot:
-            raise ValueError("mail message changed after approval; review it again")
+    # A server answers OK for a UID that is not in the mailbox, and the same UID is
+    # another message in another mailbox, so look first and name what was moved.
+    actual = _selected_mail_snapshot(m, uid_b, mailbox)
+    if expected_snapshot is not None and actual != expected_snapshot:
+        raise ValueError("mail message changed after approval; review it again")
+    archived = (
+        f"archived uid={uid} from={_bracket(actual['message_from'])} "
+        f"subject={_bracket(actual['message_subject'])}"
+    )
     if provider.uses_gmail_labels and mailbox.upper() == "INBOX":
         # Gmail never lists the selected mailbox's own label in X-GM-LABELS, so
         # removing \\Inbox while INBOX is selected answers OK and changes nothing.
@@ -219,7 +225,7 @@ def _archive_selected(
                 ) from exc
             if status != "OK":
                 raise RuntimeError(f"MOVE to Archive failed: {data!r}")
-            return f"archived uid={uid} ({provider_name}, UID MOVE)"
+            return f"{archived} ({provider_name}, UID MOVE)"
         try:
             status, data = m.uid("COPY", uid_b, _quote(provider.archive_mailbox))
         except Exception as exc:  # noqa: BLE001
@@ -251,7 +257,7 @@ def _archive_selected(
             raise MailArchivePartialError(
                 f"message copied and flagged deleted; UID EXPUNGE failed: {data!r}"
             )
-    return f"archived uid={uid} ({provider_name})"
+    return f"{archived} ({provider_name})"
 
 
 async def archive_message(
