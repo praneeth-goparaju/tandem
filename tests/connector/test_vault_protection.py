@@ -218,3 +218,9 @@ def test_every_line_that_is_not_listed_as_changed_is_the_same() -> None:
         before_kept = [line for i, line in enumerate(lines) if not any(i in b for b, _ in changed)]
         after_kept = [line for i, line in enumerate(after) if not any(i in a for _, a in changed)]
         assert before_kept == after_kept
+
+
+def test_a_wrong_path_does_not_point_to_the_other_persons_day(env: ToolEnv) -> None:
+    name = SAM_DAY.rsplit("/", 1)[1]
+    assert SAM_DAY not in _run(env, "vault_read", {"path": f"Daily/{name}"})
+    assert SAM_DAY in _run(env, "vault_read", {"path": f"Daily/{name}"}, SAM_CALL)

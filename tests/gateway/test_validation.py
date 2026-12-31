@@ -19,7 +19,7 @@ def test_required_type_enum_and_numeric_bounds() -> None:
 
     with pytest.raises(SchemaValidationError, match="provider is required"):
         validate_arguments({"limit": 3}, schema)
-    with pytest.raises(SchemaValidationError, match="enum"):
+    with pytest.raises(SchemaValidationError, match="must be one of: gmail, icloud"):
         validate_arguments({"provider": "other", "limit": 3}, schema)
     with pytest.raises(SchemaValidationError, match="maximum"):
         validate_arguments({"provider": "gmail", "limit": 11}, schema)
@@ -118,3 +118,14 @@ def test_invalid_schema_constraints_fail_closed() -> None:
         validate_arguments("x", {"type": "string", "maxLength": -1})
     with pytest.raises(SchemaValidationError, match="finite number"):
         validate_arguments(1, {"type": "number", "maximum": float("inf")})
+
+
+def test_an_unknown_name_is_reported_with_the_allowed_ones_before_a_missing_one():
+    schema = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": False,
+    }
+    with pytest.raises(SchemaValidationError, match=r"content is not an allowed property; allowed: path, text"):
+        validate_arguments({"content": "x"}, schema)

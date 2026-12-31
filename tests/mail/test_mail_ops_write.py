@@ -242,6 +242,14 @@ def test_archive_of_a_uid_that_is_not_in_the_mailbox_changes_nothing(fake_icloud
     assert [c[0] for c in fake_icloud.commands] == ["select"]
 
 
+def test_reading_a_uid_that_is_gone_says_why(fake_icloud):
+    original_uid = fake_icloud.uid
+    fake_icloud.uid = lambda *args: ("OK", [None]) if args[0] == "FETCH" else original_uid(*args)
+
+    with pytest.raises(RuntimeError, match="uid=99 not found.*search for it again"):
+        mail_ops.fetch_raw_message(fake_icloud, "99", "INBOX")
+
+
 def test_one_bad_message_does_not_stop_the_rest_of_the_batch(fake):
     results = mail_ops._archive_messages_sync("gmail", "INBOX", [("41", None), ("not-a-uid", None), ("43", None)])
     assert isinstance(results[1][1], ValueError)

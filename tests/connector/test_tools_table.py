@@ -15,7 +15,7 @@ from src.brain.connector import tools
 from src.brain.connector.config import ConnectorConfig, Integrations
 from src.brain.connector.integrations import apple, build_tools
 from src.brain.connector.layout import VaultLayout
-from src.brain.connector.tools import Call, ToolEnv, run_tool, visible
+from src.brain.connector.tools import Call, ToolEnv, audit_args, run_tool, visible
 from src.brain.connector.vault import write
 from src.brain.connector.vault.undo_store import UndoStore
 from src.gateway.validation import validate_schema
@@ -591,3 +591,31 @@ def test_vault_search_says_when_the_words_stand_in_another_order(env: ToolEnv) -
 
     assert lines[0].startswith("No line has these words as you typed them. Below: every word in one line.")
     assert "Notes/2026-12-01.md:1: zebra with paint" in lines
+
+
+def test_a_missing_note_is_answered_with_where_it_is(env: ToolEnv) -> None:
+    (env.vault / "Notes" / "2026-12-01.md").write_text("zebra\n", encoding="utf-8")
+
+    guessed = _run(env, "vault_read", {"path": "Elsewhere/2026-12-01.md"})
+    begun = _run(env, "vault_read", {"path": "Elsewhere/2026-12"})
+    nowhere = _run(env, "vault_append", {"path": "Notes/No such note.md", "text": "x"})
+
+    assert guessed == (
+        "ERROR: nothing at Elsewhere/2026-12-01.md. Did you mean Notes/2026-12-01.md?"
+    )
+    assert "Notes/2026-12-01.md" in begun
+    assert nowhere == "ERROR: nothing at Notes/No such note.md"
+
+
+def test_vault_search_with_a_field_alone_takes_any_value(env: ToolEnv) -> None:
+    (env.vault / "Notes" / "2026-12-01.md").write_text("---\ntype: log\n---\nzebra\n", encoding="utf-8")
+    (env.vault / "Notes" / "2026-12-02.md").write_text("zebra\n", encoding="utf-8")
+
+    text = _run(env, "vault_search", {"query": "zebra", "field_name": "type"})
+
+    assert "2026-12-01.md:4: zebra" in text and "2026-12-02" not in text
+    assert "field_name" in _run(env, "vault_search", {"query": "zebra", "field_value": "log"})
+
+
+def test_the_text_of_a_misnamed_argument_is_not_in_the_log() -> None:
+    assert audit_args({"content": "private words"}) == {"content": "<13 characters>"}
